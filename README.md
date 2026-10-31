@@ -35,18 +35,13 @@ bash install.sh main
 
 ## エントリーポイントのビルド
 
-[`docker-compose.yml`](docker-compose.yml) のビルド用コンテナで、[`entrypoint.go`](docker/aicontainer/entrypoint.go) からバイナリを生成できます。ホストへのGoのインストールは不要です。リポジトリのルートで次を実行してください。
+[`entrypoint.go`](docker/aicontainer/entrypoint.go) はAIイメージのビルド時に、Docker内でGoバイナリへコンパイルします。ホストへのGoのインストールは不要です。既存環境を更新する場合は、リポジトリのルートで次を実行してください。
 
 ```sh
-mkdir -p build
-docker compose run --rm --user "$(id -u):$(id -g)" build
+bash install.sh main
 ```
 
-生成物はホストの `build/entrypoint` に出力されます。ホストユーザーの権限で作成し、`build/` はGitの対象外です。ソースは読み取り専用、出力ディレクトリは書き込み可能でマウントします。
-
-ビルドには `golang:1.26-alpine` を使い、初回はDockerがイメージを取得します。Goの標準ライブラリだけで完結するため、ビルド用コンテナのネットワーク接続は無効にしています。生成物はLinux用で、CPUアーキテクチャはビルド用コンテナと同じです。
-
-AIコンテナのイメージに反映する場合は `bash install.sh main` を実行してください。こちらもDocker内でソースからバイナリを生成するため、ホストにGoは不要です。
+初回セットアップの `bash install.sh` でも同じビルドが実行されます。生成したバイナリはAIイメージ内の `/usr/local/lib/aicontainer/entrypoint` に配置されます。
 
 ## 使い方
 
