@@ -1,9 +1,13 @@
-FROM golang:1.26-alpine AS dp-builder
+FROM golang:1.26-alpine AS go-builder
 WORKDIR /build
 COPY ./docker-proxy/ .
 RUN go mod init aicontainer-dp && \
     CGO_ENABLED=0 sh test/run.sh && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /dp ./src
+
+# エントリーポイントも静的リンクしたバイナリを使う。
+COPY ./entrypoint.go /build/entrypoint.go
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /entrypoint ./entrypoint.go
 
 FROM yumayo-ai-base
 
@@ -17,11 +21,11 @@ RUN bash -c "source $HOME/.nvm/nvm.sh && npm install -g @openai/codex"
 RUN echo 'export PATH="$HOME/.nvm/versions/node/$(node --version)/bin:$PATH"' >> /home/ubuntu/.bashrc
 
 # dpで明示的にDocker Socket Proxy経由のコマンド実行を行う。
-COPY --from=dp-builder /dp /usr/local/bin/dp
+COPY --from=go-builder /dp /usr/local/bin/dp
+COPY --from=go-builder /entrypoint /usr/local/lib/aicontainer/entrypoint
 
 # 共通指示を各CLIのシステム／開発者指示として渡す。セッションの設定は書き換えない。
 COPY ./system-prompt.md /tmp/aicontainer-system-prompt.md
-COPY --chmod=0755 ./ai-cli /usr/local/lib/aicontainer/ai-cli
 USER root
 # COPYによる親ディレクトリの暗黙作成に頼らず、ubuntuが通過・読み取りできる権限で配置する。
 RUN install -d -m 0755 /etc/aicontainer && \
@@ -32,8 +36,8 @@ RUN install -d -m 0755 /etc/aicontainer && \
     bash -c 'export NVM_DIR=/home/ubuntu/.nvm; source "$NVM_DIR/nvm.sh" && \
       ln -s "$(command -v codex)" /usr/local/lib/aicontainer/bin/codex && \
       ln -s "$(command -v node)" /usr/local/bin/node' && \
-    ln -s /usr/local/lib/aicontainer/ai-cli /opt/aicontainer/bin/claude && \
-    ln -s /usr/local/lib/aicontainer/ai-cli /opt/aicontainer/bin/codex
+    ln -s /usr/local/lib/aicontainer/entrypoint /opt/aicontainer/bin/claude && \
+    ln -s /usr/local/lib/aicontainer/entrypoint /opt/aicontainer/bin/codex
 USER ubuntu
 # rootでは見逃すアクセス権の問題を、CLIと同じユーザーでビルド時に検出する。
 RUN test -f /etc/aicontainer/system-prompt.md && cat /etc/aicontainer/system-prompt.md > /dev/null
@@ -49,16 +53,10 @@ RUN chmod +x /usr/local/bin/init-firewall.sh && \
   chmod 0440 /etc/sudoers.d/ubuntu-firewall
 USER ubuntu
 
-# Copy and set up entrypoint
-COPY ./entrypoint.sh /usr/local/bin/
-USER root
-RUN chmod +x /usr/local/bin/entrypoint.sh
-USER ubuntu
-
 # ボリュームマウントポイント（セッション共有用）
 RUN mkdir -p /home/ubuntu/.ai-session
 
 WORKDIR /workspace
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/lib/aicontainer/entrypoint"]
 CMD ["bash"]

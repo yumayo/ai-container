@@ -10,10 +10,13 @@ import tempfile
 import tomllib
 import unittest
 
+from entrypoint_fixture import GO_AVAILABLE, make_entrypoint
+
 
 SOURCE = Path(__file__).resolve().parents[1] / "docker/aicontainer"
 
 
+@unittest.skipUnless(GO_AVAILABLE, "Go コンパイラが未導入のため、Go バイナリの動作テストを省略")
 class AiCliTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="aicontainer prompt ")
@@ -58,13 +61,7 @@ print(json.dumps(record))
 print("tool stderr", file=sys.stderr)
 sys.exit(17)
 '''
-        launcher = (SOURCE / "ai-cli").read_text().replace(
-            "prompt_file=/etc/aicontainer/system-prompt.md",
-            f"prompt_file='{self.prompt}'",
-        ).replace("/usr/local/lib/aicontainer/bin/", f'"{real_bin}/"')
-        wrapper = self.root / "ai-cli"
-        wrapper.write_text(launcher)
-        wrapper.chmod(0o755)
+        wrapper = make_entrypoint(self.root, prompt=self.prompt, tool_directory=real_bin)
         for tool in ("claude", "codex"):
             (real_bin / tool).write_text(mock)
             (real_bin / tool).chmod(0o755)

@@ -2,7 +2,8 @@
 /docker/aicontainer/Dockerfile* text eol=lf
 /docker/aicontainer/*.sh text eol=lf
 /docker/aicontainer/docker-proxy/test/*.sh text eol=lf
-/docker/aicontainer/ai-cli text eol=lf
+/docker/aicontainer/*.go text eol=lf
+/docker-compose.yml text eol=lf
 /docker/aicontainer/system-prompt.md text eol=lf
 /.bash_ai_container text eol=lf
 /docker/docker-proxy/Dockerfile text eol=lf

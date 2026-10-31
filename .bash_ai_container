@@ -433,7 +433,7 @@ aicontainer() {
   local launch_profile="${AICONTAINER_LAUNCH_PROFILE:-}"
   local launch_profile_runner="${AICONTAINER_LAUNCH_PROFILE_RUNNER:-}"
   if [ -n "$launch_profile" ]; then
-    if [[ "${1:-}" != claude && "${1:-}" != codex ]] || [ ! -f "$launch_profile" ] || [ ! -f "$launch_profile_runner" ]; then
+    if [[ "${1:-}" != claude && "${1:-}" != codex ]] || [ ! -f "$launch_profile" ] || { [ -n "$launch_profile_runner" ] && [ ! -f "$launch_profile_runner" ]; }; then
       __aicontainer_log_error "起動プロファイルには既存ファイルと claude / codex の明示指定が必要です。"
       return 1
     fi
@@ -707,11 +707,15 @@ aicontainer() {
   fi
 
   if [ -n "$launch_profile" ]; then
-    local profile_mount runner_mount
+    local profile_mount runner_mount profile_command=/usr/local/lib/aicontainer/entrypoint
     profile_mount="$(__aicontainer_quote_mount type=bind "source=$launch_profile" target=/etc/aicontainer/launch-profile.json readonly)"
-    runner_mount="$(__aicontainer_quote_mount type=bind "source=$launch_profile_runner" target=/etc/aicontainer/launch-profile.cjs readonly)"
-    extra_opts="$extra_opts --mount $profile_mount --mount $runner_mount"
-    cmd="node /etc/aicontainer/launch-profile.cjs /etc/aicontainer/launch-profile.json $cmd"
+    extra_opts="$extra_opts --mount $profile_mount"
+    if [ -n "$launch_profile_runner" ]; then
+      runner_mount="$(__aicontainer_quote_mount type=bind "source=$launch_profile_runner" target=/etc/aicontainer/entrypoint readonly)"
+      extra_opts="$extra_opts --mount $runner_mount"
+      profile_command=/etc/aicontainer/entrypoint
+    fi
+    cmd="$profile_command --launch-profile /etc/aicontainer/launch-profile.json $cmd"
   fi
 
   # .aicontainer の env 設定を追加

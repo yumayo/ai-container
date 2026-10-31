@@ -33,6 +33,21 @@ bash install.sh base
 bash install.sh main
 ```
 
+## エントリーポイントのビルド
+
+[`docker-compose.yml`](docker-compose.yml) のビルド用コンテナで、[`entrypoint.go`](docker/aicontainer/entrypoint.go) からバイナリを生成できます。ホストへのGoのインストールは不要です。リポジトリのルートで次を実行してください。
+
+```sh
+mkdir -p build
+docker compose run --rm --user "$(id -u):$(id -g)" build
+```
+
+生成物はホストの `build/entrypoint` に出力されます。ホストユーザーの権限で作成し、`build/` はGitの対象外です。ソースは読み取り専用、出力ディレクトリは書き込み可能でマウントします。
+
+ビルドには `golang:1.26-alpine` を使い、初回はDockerがイメージを取得します。Goの標準ライブラリだけで完結するため、ビルド用コンテナのネットワーク接続は無効にしています。生成物はLinux用で、CPUアーキテクチャはビルド用コンテナと同じです。
+
+AIコンテナのイメージに反映する場合は `bash install.sh main` を実行してください。こちらもDocker内でソースからバイナリを生成するため、ホストにGoは不要です。
+
 ## 使い方
 
 ```sh
@@ -43,11 +58,10 @@ aicontainer bash         # .aicontainer の tool を維持して bash を起動
 
 認証情報・チャット履歴はモードごとに `.claude.local` / `.codex.local` へ分離保存されます。
 
-アプリから起動時だけ MCP などの設定を渡す場合は、JSON ファイルを `AICONTAINER_LAUNCH_PROFILE`、本リポジトリの `docker/aicontainer/launch-profile.cjs` を `AICONTAINER_LAUNCH_PROFILE_RUNNER` に指定します。プロジェクトのディレクトリで次を実行してください。既存の `.aicontainer` や AI ツールの設定ファイルは変更しません。
+アプリから起動時だけ MCP などの設定を渡す場合は、JSON ファイルを `AICONTAINER_LAUNCH_PROFILE` に指定します。プロジェクトのディレクトリで次を実行してください。既存の `.aicontainer` や AI ツールの設定ファイルは変更しません。
 
 ```sh
 AICONTAINER_LAUNCH_PROFILE="$PWD/.runtime/launch.json" \
-AICONTAINER_LAUNCH_PROFILE_RUNNER="/path/to/ai-container/docker/aicontainer/launch-profile.cjs" \
 aicontainer codex
 ```
 
@@ -58,7 +72,13 @@ aicontainer codex
 }
 ```
 
-プロファイルと起動補助スクリプトには既存ファイルの絶対パスを指定し、`aicontainer claude` または `aicontainer codex` で起動してください。両ファイルを読み取り専用で渡し、コンテナ内で引数の配列と環境変数へ変換します。ファイル内容をシェルで実行したり、Docker の引数に出力したりしません。起動ログでは設定値・プロンプトを伏せ、環境変数の値は出力しません。共通システムプロンプトと既存の認証・履歴は維持します。現在のイメージが共通 CLI ラッパーに対応していれば、イメージの再ビルドは不要です。
+プロファイルには既存ファイルの絶対パスを指定し、`aicontainer claude` または `aicontainer codex` で起動してください。ファイルを読み取り専用で渡し、コンテナ内で引数の配列と環境変数へ変換します。ファイル内容をシェルで実行したり、Docker の引数に出力したりしません。起動ログでは設定値・プロンプトを伏せ、環境変数の値は出力しません。共通システムプロンプトと既存の認証・履歴は維持します。
+
+コンテナの初期化、CLI の共通設定、起動プロファイルの読み込みは [`entrypoint.go`](docker/aicontainer/entrypoint.go) にまとめています。Dockerの起動時はファイアウォールを初期化してコマンドを実行し、`claude` / `codex` のシンボリックリンクからの起動時は共通指示と機能制限を適用します。プロファイルは同じバイナリの `--launch-profile` で読み込みます。`syscall.Exec` でコマンドへ置き換わり、入出力・シグナル・終了コードを直接引き継ぎます。
+
+Dockerfileでは既存のGoビルドステージで `CGO_ENABLED=0` と `-trimpath -ldflags="-s -w"` を使い、実行用イメージにバイナリを `/usr/local/lib/aicontainer/entrypoint` として配置します。
+
+統合版への更新時は、ホスト側の `.bash_ai_container` を更新して読み込み直し、`bash install.sh main` でAIイメージを再ビルドしてください。`AICONTAINER_LAUNCH_PROFILE_RUNNER` は通常省略できます。独自にビルドしたバイナリを使う場合は、この変数にビルド済みLinuxバイナリの絶対パスを指定すると、読み取り専用でマウントします。Goのソースファイルは指定できません。従来の起動補助スクリプトを指定している呼び出し元も更新してください。
 
 形式は上記 2 プロパティのみで、ファイルは 1 MiB 以下、引数・環境変数は各 1,000 個以下です。値は NUL を含まない文字列、環境変数名は英字または `_` で始まる英数字・`_` に限ります。プロファイルと起動補助のパスに含まれるカンマ・空白・引用符も保持します。秘密を含むファイルは呼び出し元で Git の対象外にし、AI の終了後に削除してください。プロファイルで通信許可は増えません。HTTP MCP の接続先は `.aicontainer` の `allow-ip` / `allow-dns` で起動前に許可します。
 
@@ -304,7 +324,7 @@ sh docker/aicontainer/docker-proxy/test/run.sh
 node --test test/test_dp.cjs
 ```
 
-共通指示の注入・起動設定のテスト:
+共通指示の注入・起動設定のテストは、一時ディレクトリへGoバイナリをビルドして検証します。この動作テストにはGoとPythonが必要です。Goコンパイラが未導入の場合はバイナリを使うケースをスキップし、その旨を結果に表示します。
 
 ```sh
 python3 -m unittest discover -s test -p 'test_*.py'

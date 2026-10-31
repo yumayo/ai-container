@@ -12,10 +12,10 @@ import tempfile
 import time
 import unittest
 
+from entrypoint_fixture import GO_AVAILABLE, make_entrypoint
 
-SOURCE = Path(__file__).resolve().parents[1] / "docker/aicontainer/launch-profile.cjs"
 
-
+@unittest.skipUnless(GO_AVAILABLE, "Go コンパイラが未導入のため、Go バイナリの動作テストを省略")
 class LaunchProfileTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ai profile 日本語 ")
@@ -40,17 +40,15 @@ sys.exit(17)
             path = self.bin / tool
             path.write_text(mock)
             path.chmod(0o755)
-        self.runner = self.root / "launch-profile.cjs"
-        self.runner.write_text(SOURCE.read_text().replace(
-            "const toolDirectory = '/opt/aicontainer/bin';",
-            f"const toolDirectory = {json.dumps(str(self.bin))};",
-        ))
+        self.prompt = self.root / "system-prompt.md"
+        self.prompt.write_text('Container instructions with "quotes"\n')
+        self.runner = make_entrypoint(self.root, prompt=self.prompt, tool_directory=self.bin)
         self.env = dict(os.environ, PROFILE_TEST_RECORD=str(self.record),
-                        PROFILE_TEST_EXISTING="kept")
+                        PROFILE_TEST_EXISTING="kept", AICONTAINER_CODEX_MODE="restricted")
 
     def run_profile(self, profile, tool="codex", *arguments):
         self.profile.write_text(json.dumps(profile))
-        return subprocess.run(["node", str(self.runner), str(self.profile), tool, *arguments],
+        return subprocess.run([str(self.runner), "--launch-profile", str(self.profile), tool, *arguments],
                               cwd=self.root, env=self.env, input="stdin payload\n",
                               text=True, capture_output=True)
 
@@ -63,9 +61,18 @@ sys.exit(17)
                     "MASTERDATAEDITOR_MCP_TOKEN": self.secret}}, tool, "--continue")
                 self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
                 self.assertEqual(result.stdout, "tool stdout\n")
-                self.assertEqual(result.stderr, "tool stderr\n")
+                log, tool_stderr = result.stderr.splitlines()
+                self.assertTrue(log.startswith("aicontainer: exec: "))
+                self.assertNotIn(self.secret, log)
+                self.assertEqual(tool_stderr, "tool stderr")
                 record = json.loads(self.record.read_text())
-                self.assertEqual(record["arguments"], ["--continue", *extra])
+                if tool == "claude":
+                    injected = ["--append-system-prompt-file", str(self.prompt)]
+                else:
+                    injected = ["-c", "developer_instructions=" + json.dumps(self.prompt.read_text()),
+                                "-c", 'web_search="disabled"', "-c", "features.apps=false",
+                                "-c", "features.worktrees=false", "--no-daemon"]
+                self.assertEqual(record["arguments"], [*injected, "--continue", *extra])
                 self.assertEqual(record["token"], self.secret)
                 self.assertEqual(record["existing"], "kept")
                 self.assertEqual(record["cwd"], str(self.root))
@@ -75,11 +82,18 @@ sys.exit(17)
     def test_invalid_profiles_and_tools_do_not_launch_or_print_secret_values(self):
         invalid = [None, [], {}, {"arguments": [], "environment": {}, "extra": self.secret},
                    {"arguments": [42], "environment": {}},
+                   {"arguments": [None], "environment": {}},
+                   {"arguments": None, "environment": {}},
+                   {"Arguments": [], "environment": {}},
                    {"arguments": ["\0"], "environment": {}},
                    {"arguments": [], "environment": {"NOT VALID": self.secret}},
                    {"arguments": [], "environment": {"TOKEN": 42}},
+                   {"arguments": [], "environment": {"TOKEN": None}},
                    {"arguments": [], "environment": {"TOKEN": "\0"}},
-                   {"arguments": [], "environment": []}]
+                   {"arguments": [], "environment": []},
+                   {"arguments": [""] * 1001, "environment": {}},
+                   {"arguments": [], "environment": {f"VAR_{i}": "" for i in range(1001)}},
+                   {"arguments": [self.secret + "x" * 1048576], "environment": {}}]
         for profile in invalid:
             with self.subTest(profile=profile):
                 result = self.run_profile(profile)
@@ -95,11 +109,24 @@ sys.exit(17)
         for existing in (True, False):
             if not existing:
                 self.profile.unlink()
-            result = subprocess.run(["node", str(self.runner), str(self.profile), "codex"],
+            result = subprocess.run([str(self.runner), "--launch-profile", str(self.profile), "codex"],
                                     env=self.env, text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn(self.secret, result.stdout + result.stderr)
             self.assertFalse(self.record.exists())
+
+    def test_tool_startup_failures_do_not_echo_secret_values(self):
+        result = self.run_profile({"arguments": [], "environment": {"TOKEN": self.secret + "x" * 140000}})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("コマンドを起動できません", result.stderr)
+        self.assertNotIn(self.secret, result.stdout + result.stderr)
+        self.assertFalse(self.record.exists())
+        (self.bin / "codex").unlink()
+        result = self.run_profile({"arguments": [self.secret], "environment": {}})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("コマンドを起動できません", result.stderr)
+        self.assertNotIn(self.secret, result.stdout + result.stderr)
+        self.assertFalse(self.record.exists())
 
     def run_terminal_signal(self, signal_to_parent):
         tool = self.bin / "codex"
@@ -121,7 +148,8 @@ while True:
         pid, terminal = pty.fork()
         if pid == 0:
             os.chdir(self.root)
-            os.execvpe("node", ["node", str(self.runner), str(self.profile), "codex"], self.env)
+            command = [str(self.runner), "--launch-profile", str(self.profile), "codex"]
+            os.execvpe(command[0], command, self.env)
         received = bytearray()
 
         def read_until(marker, seconds):
@@ -147,12 +175,10 @@ while True:
                 read_until(b"TOOL_TERMINATE", 5)
                 self.assertEqual(received.count(b"TOOL_TERMINATE"), 1)
             else:
-                # 親のイベントループが遅れた状態でも、端末の SIGINT は子へ直接届く。
-                os.kill(pid, signal.SIGSTOP)
+                # プロセス置換後の CLI が、端末の SIGINT を 1 回だけ受け取る。
                 os.write(terminal, b"\x03")
                 read_until(b"TOOL_INTERRUPT", 5)
                 self.assertIn(b"TOOL_INTERRUPT", received)
-                os.kill(pid, signal.SIGCONT)
                 read_until(None, 0.5)
                 self.assertEqual(received.count(b"TOOL_INTERRUPT"), 1, received.decode(errors="replace"))
         finally:

@@ -1,0 +1,29 @@
+# リポジトリのルートで実行する:
+#   mkdir -p build
+#   docker compose run --rm --user "$(id -u):$(id -g)" build
+services:
+  build:
+    image: golang:1.26-alpine
+    working_dir: /src
+    network_mode: none
+    environment:
+      CGO_ENABLED: "0"
+      GOOS: linux
+      GOTOOLCHAIN: local
+      GOPROXY: "off"
+      GOWORK: "off"
+      # --user で指定したホストユーザーも書き込める場所にキャッシュする。
+      GOCACHE: /tmp/go-build
+    volumes:
+      - type: bind
+        source: ./docker/aicontainer/entrypoint.go
+        target: /src/entrypoint.go
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./build
+        target: /out
+        bind:
+          create_host_path: false
+    command: ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/entrypoint", "/src/entrypoint.go"]

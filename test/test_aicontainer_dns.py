@@ -158,6 +158,8 @@ sys.exit(int(os.environ.get("DNS_CONFIG_TEST_EXIT", "0")))
                         OPENAI_API_KEY="", PATH=str(self.root) + os.pathsep + os.environ["PATH"])
         self.env.pop("DOCKER_API_VERSION", None)
         self.env.pop("AICONTAINER_EVENT_SOCKET", None)
+        self.env.pop("AICONTAINER_LAUNCH_PROFILE", None)
+        self.env.pop("AICONTAINER_LAUNCH_PROFILE_RUNNER", None)
 
     def run_launcher(self, *args):
         return subprocess.run(["bash", "-c", 'source "$1"; aicontainer "${@:2}"',
@@ -933,10 +935,11 @@ print(directory)
         workspace = self.root / 'profile, workspace 日本語 "quote"'
         workspace.mkdir()
         profile = workspace / "launch, profile.json"
-        runner = workspace / 'runner, 日本語 "quote".cjs'
+        runner = workspace / 'entrypoint, 日本語 "quote"'
         secret = "secret-that-must-not-enter-docker-arguments"
         profile.write_text(json.dumps({"arguments": ["--continue"], "environment": {"TOKEN": secret}}))
-        runner.write_text("// Docker を起動せず、マウント引数の境界を検証する。\n")
+        runner.write_text("binary runner mount fixture\n")
+        runner.chmod(0o755)
         self.env.update(AICONTAINER_LAUNCH_PROFILE=str(profile), AICONTAINER_LAUNCH_PROFILE_RUNNER=str(runner))
         config = workspace / ".aicontainer"
         config.write_text("codex_mode=restricted\n")
@@ -954,11 +957,56 @@ print(directory)
                 self.assertIn(["type=bind", f"source={profile}",
                                "target=/etc/aicontainer/launch-profile.json", "readonly"], mounts)
                 self.assertIn(["type=bind", f"source={runner}",
-                               "target=/etc/aicontainer/launch-profile.cjs", "readonly"], mounts)
+                               "target=/etc/aicontainer/entrypoint", "readonly"], mounts)
+                self.assertIn("/etc/aicontainer/entrypoint --launch-profile /etc/aicontainer/launch-profile.json " + tool, args[-1])
                 self.assertNotIn(secret, result.stdout + result.stderr + json.dumps(args))
                 self.assertEqual(config.read_bytes(), original_config)
                 self.assertEqual(profile.read_bytes(), original_profile)
                 self.assertIn("AICONTAINER_CODEX_MODE=restricted", args)
+
+    def test_profile_uses_bundled_entrypoint_without_a_host_runner(self):
+        profile = self.root / "launch profile.json"
+        profile.write_text(json.dumps({"arguments": [], "environment": {}}))
+        self.env["AICONTAINER_LAUNCH_PROFILE"] = str(profile)
+        for tool in ("claude", "codex"):
+            with self.subTest(tool=tool):
+                result = self.run_launcher(tool)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                args = json.loads(self.calls.read_text())["args"]
+                mounts = [next(csv.reader([args[index + 1]], strict=True))
+                          for index, arg in enumerate(args) if arg == "--mount"]
+                self.assertIn(["type=bind", f"source={profile}",
+                               "target=/etc/aicontainer/launch-profile.json", "readonly"], mounts)
+                self.assertFalse(any("target=/etc/aicontainer/entrypoint" in mount for mount in mounts))
+                self.assertIn("/usr/local/lib/aicontainer/entrypoint --launch-profile /etc/aicontainer/launch-profile.json " + tool, args[-1])
+
+    def test_profile_can_use_an_explicit_go_binary_runner(self):
+        profile = self.root / "launch.json"
+        profile.write_text(json.dumps({"arguments": [], "environment": {}}))
+        runner = self.root / 'entrypoint binary, 日本語 "quote"'
+        runner.write_text("binary runner mount fixture\n")
+        runner.chmod(0o755)
+        self.env.update(AICONTAINER_LAUNCH_PROFILE=str(profile), AICONTAINER_LAUNCH_PROFILE_RUNNER=str(runner))
+        result = self.run_launcher("codex")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        args = json.loads(self.calls.read_text())["args"]
+        mounts = [next(csv.reader([args[index + 1]], strict=True))
+                  for index, arg in enumerate(args) if arg == "--mount"]
+        self.assertIn(["type=bind", f"source={runner}", "target=/etc/aicontainer/entrypoint", "readonly"], mounts)
+        self.assertIn("/etc/aicontainer/entrypoint --launch-profile /etc/aicontainer/launch-profile.json codex", args[-1])
+        self.assertNotIn("node /etc/aicontainer/entrypoint", args[-1])
+
+    def test_profile_requires_an_existing_file_explicit_tool_and_valid_optional_runner(self):
+        profile = self.root / "launch.json"
+        profile.write_text(json.dumps({"arguments": [], "environment": {}}))
+        for tool, filename, runner in (("bash", profile, ""), ("codex", profile, "/missing-runner"),
+                                       ("codex", self.root / "missing-profile", "")):
+            with self.subTest(tool=tool, filename=filename, runner=runner):
+                self.env.update(AICONTAINER_LAUNCH_PROFILE=str(filename), AICONTAINER_LAUNCH_PROFILE_RUNNER=runner)
+                result = self.run_launcher(tool)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("起動プロファイル", result.stderr)
+                self.assertFalse((self.root / "docker-events.jsonl").exists())
 
     def test_relative_and_absolute_session_paths_preserve_realpath_and_visibility(self):
         workspace = self.root / 'workspace 日本語 "quote" $(touch injected)'
