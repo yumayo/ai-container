@@ -11,10 +11,16 @@ SOURCE = Path(__file__).resolve().parents[1] / "docker/aicontainer"
 GO_AVAILABLE = shutil.which("go") is not None
 
 
-def make_entrypoint(root, *, prompt=None, tool_directory=None):
+def make_entrypoint(root, *, prompt=None, tool_directory=None, firewall_directory=None):
     source = (SOURCE / "entrypoint.go").read_text()
+    firewall_paths = [] if firewall_directory is None else [
+        ("firewallDNSFile", "/etc/aicontainer/dns", firewall_directory / "dns"),
+        ("firewallIPsFile", "/etc/aicontainer/ips", firewall_directory / "ips"),
+        ("firewallHostsFile", "/etc/hosts", firewall_directory / "hosts"),
+    ]
     for name, original, replacement in (("promptFile", "/etc/aicontainer/system-prompt.md", prompt),
-                                         ("toolDirectory", "/usr/local/lib/aicontainer/bin", tool_directory)):
+                                         ("toolDirectory", "/usr/local/lib/aicontainer/bin", tool_directory),
+                                         *firewall_paths):
         if replacement is not None:
             literal = json.dumps(str(replacement), ensure_ascii=False)
             source = source.replace(f'var {name} = "{original}"', f"var {name} = {literal}")

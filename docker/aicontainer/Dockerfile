@@ -45,11 +45,9 @@ ENV PATH="/opt/aicontainer/bin:${PATH}"
 # nvmや~/.local/binのPATH設定後も、対話Bashでは必ずラッパーを選ぶ。
 RUN echo 'export PATH="/opt/aicontainer/bin:$PATH"' >> /home/ubuntu/.bashrc
 
-# Copy and set up firewall script
-COPY ./init-firewall.sh /usr/local/bin/
+# ファイアウォール設定だけを昇格し、CLI や任意コマンドの root 実行は許可しない。
 USER root
-RUN chmod +x /usr/local/bin/init-firewall.sh && \
-  echo "ubuntu ALL=(root) NOPASSWD: /usr/local/bin/init-firewall.sh" > /etc/sudoers.d/ubuntu-firewall && \
+RUN echo "ubuntu ALL=(root) NOPASSWD: /usr/local/lib/aicontainer/entrypoint --init-firewall claude, /usr/local/lib/aicontainer/entrypoint --init-firewall codex" > /etc/sudoers.d/ubuntu-firewall && \
   chmod 0440 /etc/sudoers.d/ubuntu-firewall
 USER ubuntu
 

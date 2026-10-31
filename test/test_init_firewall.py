@@ -1,6 +1,6 @@
 """実行方法: python3 -m unittest discover -s test -p 'test_init_firewall.py'
 
-テスト専用のhostsファイルと模擬ネットワークコマンドでスクリプトを検証する。
+テスト専用のhostsファイルと模擬ネットワークコマンドでGoバイナリを検証する。
 管理者権限やDNS通信は不要で、実環境のファイアウォールも変更しない。
 """
 
@@ -13,8 +13,8 @@ import sys
 import tempfile
 import unittest
 
+from entrypoint_fixture import GO_AVAILABLE, make_entrypoint
 
-SCRIPT = Path(__file__).resolve().parents[1] / "docker/aicontainer/init-firewall.sh"
 ANSWERS = {
     "api.anthropic.com": ["203.0.113.10", "203.0.113.11"],
     "platform.claude.com": ["203.0.113.12"],
@@ -65,6 +65,9 @@ def mock_main():
     command, args = Path(sys.argv[0]).name, sys.argv[1:]
     event = {"command": command, "args": args, "hosts": hosts}
     state.setdefault("events", []).append(event)
+    if state.get("fail_command") == command:
+        (root / "state.json").write_text(json.dumps(state))
+        sys.exit(1)
     result = 0
     if command == "getent":
         domain = args[-1]
@@ -117,21 +120,15 @@ def mock_main():
     sys.exit(result)
 
 
+@unittest.skipUnless(GO_AVAILABLE, "Go コンパイラが未導入のため、Go バイナリの動作テストを省略")
 class FirewallTest(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.hosts = self.root / "hosts"
-        self.original_hosts = "127.0.0.1 localhost\n172.18.0.2 container custom-alias\n"
-        self.hosts.write_text(self.original_hosts)
-        self.dns = self.root / "dns"
-        self.ips = self.root / "ips"
-        self.script = self.root / "init-firewall.sh"
-        self.script.write_text(SCRIPT.read_text().replace("/etc/hosts", str(self.hosts))
-                               .replace("/etc/aicontainer/dns", str(self.dns))
-                               .replace("/etc/aicontainer/ips", str(self.ips)))
-        mock = self.root / "mock"
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix="ai firewall 日本語 ")
+        cls.addClassCleanup(temp.cleanup)
+        cls.root = Path(temp.name)
+        cls.runner = make_entrypoint(cls.root, firewall_directory=cls.root)
+        mock = cls.root / "mock"
         mock.write_text(
             f"#!{sys.executable}\nimport sys\n"
             f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
@@ -139,7 +136,16 @@ class FirewallTest(unittest.TestCase):
         )
         mock.chmod(0o755)
         for command in ("iptables", "ip6tables", "ipset", "getent", "curl"):
-            (self.root / command).symlink_to(mock)
+            (cls.root / command).symlink_to(mock)
+
+    def setUp(self):
+        self.hosts = self.root / "hosts"
+        self.original_hosts = "127.0.0.1 localhost\n172.18.0.2 container custom-alias\n"
+        self.hosts.write_text(self.original_hosts)
+        self.dns = self.root / "dns"
+        self.ips = self.root / "ips"
+        self.dns.unlink(missing_ok=True)
+        self.ips.unlink(missing_ok=True)
         self.save_state({"answers": ANSWERS})
 
     def save_state(self, state):
@@ -148,12 +154,12 @@ class FirewallTest(unittest.TestCase):
     def state(self):
         return json.loads((self.root / "state.json").read_text())
 
-    def run_script(self, mode="claude", success=True, extra_args=(), extra_env=None):
+    def run_firewall(self, mode="claude", success=True, extra_args=(), extra_env=None):
         env = dict(os.environ, FIREWALL_TEST_DIR=str(self.root), PYTHONDONTWRITEBYTECODE="1",
                    PATH=str(self.root) + os.pathsep + os.environ["PATH"])
         env.update(extra_env or {})
-        result = subprocess.run(["bash", str(self.script), mode, *extra_args], env=env,
-                                text=True, capture_output=True)
+        result = subprocess.run([str(self.runner), "--init-firewall", mode, *extra_args], env=env,
+                                text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return self.state()
 
@@ -164,7 +170,7 @@ class FirewallTest(unittest.TestCase):
                 self.hosts.write_text(self.original_hosts)
                 inode = self.hosts.stat().st_ino
                 self.save_state({"answers": ANSWERS})
-                state = self.run_script(mode)
+                state = self.run_firewall(mode)
                 first_rule = next(e for e in state["events"] if e["command"] == "iptables")
                 for domain in domains + ["example.com"]:
                     for address in ANSWERS[domain]:
@@ -180,7 +186,7 @@ class FirewallTest(unittest.TestCase):
     def test_dns_is_rejected_outside_localhost_even_on_otherwise_permitted_paths(self):
         self.dns.write_text("postgres\n")
         self.save_state({"answers": {**ANSWERS, "postgres": ["172.18.0.3"]}})
-        state = self.run_script()
+        state = self.run_firewall()
         for address in ("8.8.8.8", "127.0.0.2", "127.0.0.11", "172.18.0.1", "172.18.0.2",
                         "172.18.0.3", "203.0.113.10", "2001:4860:4860::8888"):
             for protocol in ("udp", "tcp"):
@@ -201,7 +207,7 @@ class FirewallTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.hosts.write_text(self.original_hosts)
                 self.save_state({"answers": ANSWERS})
-                state = self.run_script(mode)
+                state = self.run_firewall(mode)
                 for address in ("127.0.0.1", "::1"):
                     for protocol in ("tcp", "udp"):
                         for port in (1, 53, 80, 443, 8080, 46657, 65535):
@@ -218,7 +224,7 @@ class FirewallTest(unittest.TestCase):
     def test_only_localhost_api_addresses_and_docker_peers_are_allowed(self):
         self.dns.write_text("postgres\n")
         self.save_state({"answers": {**ANSWERS, "postgres": ["172.18.0.3", "172.18.42.10"]}})
-        state = self.run_script()
+        state = self.run_firewall()
         for established in (False, True):
             for address in ("127.0.0.2", "127.0.0.11", "172.18.0.1", "172.18.0.2",
                             "192.168.1.10", "198.51.100.10", "172.19.0.3",
@@ -248,7 +254,7 @@ class FirewallTest(unittest.TestCase):
         self.assertEqual(verdict(state, "172.18.0.4", 8080), "REJECT")
 
     def test_docker_peers_are_not_allowed_without_dns_configuration(self):
-        state = self.run_script()
+        state = self.run_firewall()
         for address in ("172.18.0.3", "172.18.42.10", "10.42.9.10"):
             self.assertEqual(verdict(state, address, 8080), "REJECT")
 
@@ -260,7 +266,7 @@ class FirewallTest(unittest.TestCase):
                 self.ips.write_text("192.168.1.10\n172.20.42.7/16\n192.168.1.10\n"
                                     "10.0.0.8/31\n10.0.1.7/32")
                 self.save_state({"answers": {**ANSWERS, "postgres": ["172.18.0.3"]}})
-                state = self.run_script(mode)
+                state = self.run_firewall(mode)
                 for address in ("192.168.1.10", "172.20.0.1", "172.20.255.254",
                                 "172.18.0.3", "10.0.0.8", "10.0.0.9", "10.0.1.7"):
                     for protocol in ("tcp", "udp"):
@@ -281,12 +287,12 @@ class FirewallTest(unittest.TestCase):
                 # 再実行時は追加IPのためのDNSや環境変数を必要としない。
                 state["answers"] = {}
                 self.save_state(state)
-                rerun = self.run_script(mode)
+                rerun = self.run_firewall(mode)
                 self.assertEqual(rerun["allowed"], state["allowed"])
 
     def test_allow_ip_zero_prefix_preserves_dns_container_ip_and_external_ipv6_restrictions(self):
         self.ips.write_text("0.0.0.0/0\n")
-        state = self.run_script()
+        state = self.run_firewall()
         for address in ("1.1.1.1", "128.0.0.1", "192.168.1.10", "172.18.0.1"):
             self.assertEqual(verdict(state, address, 8080), "ACCEPT")
             self.assertEqual(verdict(state, address, 8080, chain="INPUT", established=True), "ACCEPT")
@@ -315,24 +321,46 @@ class FirewallTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.ips.write_text("192.168.1.10\n" + value + "\n")
                 self.save_state({"answers": ANSWERS})
-                state = self.run_script(success=False)
+                state = self.run_firewall(success=False)
                 self.assertEqual(self.hosts.read_text(), self.original_hosts)
                 self.assertFalse(state.get("events"))
 
     def test_allow_ip_cannot_be_added_through_arguments_or_environment(self):
-        state = self.run_script(extra_args=("0.0.0.0/0",),
-                                extra_env={"AICONTAINER_ALLOWED_IPS": "0.0.0.0/0"})
+        state = self.run_firewall(extra_args=("0.0.0.0/0",), success=False)
+        self.assertFalse(state.get("events"))
+        self.assertEqual(self.hosts.read_text(), self.original_hosts)
+        state = self.run_firewall(extra_env={"AICONTAINER_ALLOWED_IPS": "0.0.0.0/0",
+                                          "AICONTAINER_ALLOWED_DOMAINS": "example.com"})
         self.assertEqual(verdict(state, "192.168.1.10", 8080), "REJECT")
+        self.assertEqual(verdict(state, "198.51.100.10", 443), "REJECT")
+
+    def test_invalid_mode_and_extra_command_leave_hosts_and_firewall_untouched(self):
+        for mode, extra in (("unknown", ()), ("claude", ("sh", "-c", "touch injected")),
+                            ("claude", ("--launch-profile", "profile.json", "codex"))):
+            with self.subTest(mode=mode, extra=extra):
+                state = self.run_firewall(mode, extra_args=extra, success=False)
+                self.assertFalse(state.get("events"))
+                self.assertEqual(self.hosts.read_text(), self.original_hosts)
+                self.assertFalse((self.root / "injected").exists())
+
+    def test_rule_failure_stops_configuration_before_verification(self):
+        for command in ("iptables", "ip6tables", "ipset"):
+            with self.subTest(command=command):
+                self.hosts.write_text(self.original_hosts)
+                self.save_state({"answers": ANSWERS, "fail_command": command})
+                state = self.run_firewall(success=False)
+                self.assertFalse(any(e["command"] == "curl" for e in state["events"]))
+                self.assertEqual(state["events"][-1]["command"], command)
 
     def test_allow_ip_verification_skips_allowed_cidr_and_probes_outside_it(self):
         self.ips.write_text("198.51.100.0/24\n")
-        state = self.run_script()
+        state = self.run_firewall()
         self.assertEqual(verdict(state, "198.51.100.10", 443), "ACCEPT")
         self.assertFalse(any(e["command"] == "curl" and e["args"][-1] == "https://example.com"
                              for e in state["events"]))
         self.hosts.write_text(self.original_hosts)
         self.save_state({"answers": {**ANSWERS, "example.com": ["198.51.100.10", "198.51.101.10"]}})
-        state = self.run_script()
+        state = self.run_firewall()
         probe = next(e for e in state["events"] if e["command"] == "curl"
                      and e["args"][-1] == "https://example.com")
         self.assertEqual(probe["resolved"], ["198.51.101.10"])
@@ -342,7 +370,7 @@ class FirewallTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.dns.write_text(name + "\n")
                 self.save_state({"answers": ANSWERS})
-                state = self.run_script(success=False)
+                state = self.run_firewall(success=False)
                 self.assertEqual(self.hosts.read_text(), self.original_hosts)
                 self.assertFalse(state.get("events"))
 
@@ -350,7 +378,7 @@ class FirewallTest(unittest.TestCase):
         self.dns.write_text("postgres\napi.anthropic.com\nPOSTGRES\nredis\n")
         self.save_state({"answers": {**ANSWERS, "postgres": ["172.18.0.3", "172.18.0.4"],
                                      "redis": ["172.18.0.5"]}})
-        state = self.run_script()
+        state = self.run_firewall()
         hosts = self.hosts.read_text()
         first_rule = next(e for e in state["events"] if e["command"] == "iptables")
         for address, name in (("172.18.0.3", "postgres"), ("172.18.0.4", "postgres"),
@@ -362,20 +390,20 @@ class FirewallTest(unittest.TestCase):
         state["answers"] = {}
         state["events"] = []
         self.save_state(state)
-        state = self.run_script()
+        state = self.run_firewall()
         self.assertEqual(self.hosts.read_text(), hosts)
         self.assertTrue(all(e["source"] == "hosts" for e in state["events"]
                             if e["command"] == "getent"))
 
     def test_missing_configured_name_stops_before_firewall_changes(self):
         self.dns.write_text("missing-container\n")
-        state = self.run_script(success=False)
+        state = self.run_firewall(success=False)
         self.assertEqual(self.hosts.read_text(), self.original_hosts)
         self.assertTrue(all(e["command"] == "getent" for e in state["events"]))
 
     def test_verification_domain_can_also_be_explicitly_allowed(self):
         self.dns.write_text("example.com\n")
-        state = self.run_script()
+        state = self.run_firewall()
         self.assertEqual(self.hosts.read_text().count("198.51.100.10\texample.com\n"), 1)
         self.assertEqual(verdict(state, "198.51.100.10", 443), "ACCEPT")
 
@@ -383,19 +411,19 @@ class FirewallTest(unittest.TestCase):
         self.dns.write_text("service.local\n")
         self.save_state({"answers": {**ANSWERS, "service.local": ["198.51.100.10"],
                                      "example.com": ["198.51.100.10", "198.51.100.11"]}})
-        state = self.run_script()
+        state = self.run_firewall()
         probe = next(e for e in state["events"] if e["command"] == "curl"
                      and e["args"][-1] == "https://example.com")
         self.assertEqual(probe["resolved"], ["198.51.100.11"])
 
     def test_rerun_uses_hosts_without_dns_or_duplicate_entries(self):
-        self.run_script("codex")
+        self.run_firewall("codex")
         first_hosts = self.hosts.read_text()
         state = self.state()
         state["answers"] = {}
         state["events"] = []
         self.save_state(state)
-        state = self.run_script("codex")
+        state = self.run_firewall("codex")
         self.assertEqual(self.hosts.read_text(), first_hosts)
         self.assertTrue(all(e["source"] == "hosts" for e in state["events"]
                             if e["command"] == "getent"))
@@ -404,7 +432,7 @@ class FirewallTest(unittest.TestCase):
         self.hosts.write_text(self.original_hosts + "# BEGIN ai-container firewall\n"
                              "203.0.113.99 stale.example\n# END ai-container firewall\n"
                              "172.18.0.3 another-container\n")
-        self.run_script()
+        self.run_firewall()
         hosts = self.hosts.read_text()
         self.assertNotIn("stale.example", hosts)
         self.assertIn("172.18.0.3 another-container\n", hosts)
@@ -416,7 +444,7 @@ class FirewallTest(unittest.TestCase):
                                ("api.anthropic.com", ["bad-address"])):
             with self.subTest(domain=domain, answer=answer):
                 self.save_state({"answers": {**ANSWERS, domain: answer}})
-                state = self.run_script(success=False)
+                state = self.run_firewall(success=False)
                 self.assertEqual(self.hosts.read_text(), self.original_hosts)
                 self.assertTrue(all(e["command"] == "getent" for e in state["events"]))
 
@@ -424,7 +452,7 @@ class FirewallTest(unittest.TestCase):
         for failure in ("allow_blocked", "deny_allowed"):
             with self.subTest(failure=failure):
                 self.save_state({"answers": ANSWERS, failure: True})
-                self.run_script(success=False)
+                self.run_firewall(success=False)
 
 
 if __name__ == "__main__":

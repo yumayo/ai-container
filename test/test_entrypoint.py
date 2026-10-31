@@ -60,7 +60,7 @@ sys.exit(17)
                         self.env["FIREWALL_MODE"] = mode
                     process, stdout, stderr, events = self.run_entrypoint(command, *extra)
                     self.assertEqual(process.returncode, 17, stdout + stderr)
-                    self.assertEqual(events[0], {"firewall": ["/usr/local/bin/init-firewall.sh", mode or "claude"]})
+                    self.assertEqual(events[0], {"firewall": ["/usr/local/lib/aicontainer/entrypoint", "--init-firewall", mode or "claude"]})
                     self.assertEqual(events[1], {"arguments": extra, "pid": process.pid,
                                                 "cwd": str(self.root), "stdin": "stdin payload\n", "existing": "kept"})
                     self.assertIn("Firewall initialization complete", stdout)

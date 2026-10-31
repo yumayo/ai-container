@@ -1,16 +1,19 @@
 package main
 
-// コンテナ起動・CLI の直接起動・起動プロファイルを、このファイルで扱う。
+// コンテナ起動・ファイアウォール・CLI の直接起動・起動プロファイルを、このファイルで扱う。
 // claude / codex はビルドしたバイナリへのシンボリックリンク。
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,6 +21,9 @@ import (
 
 var promptFile = "/etc/aicontainer/system-prompt.md"
 var toolDirectory = "/usr/local/lib/aicontainer/bin"
+var firewallDNSFile = "/etc/aicontainer/dns"
+var firewallIPsFile = "/etc/aicontainer/ips"
+var firewallHostsFile = "/etc/hosts"
 var unquotedArgument = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
 
 func fail(message string, code int) {
@@ -32,13 +38,303 @@ func initializeFirewall() {
 	}
 	now := func() string { return time.Now().Format("15:04:05") }
 	fmt.Printf("\033[0;34m\033[1m[%s] ▶ Initializing firewall (mode: %s)...\033[0m\n", now(), mode)
-	command := exec.Command("sudo", "/usr/local/bin/init-firewall.sh", mode)
+	// sudoers はこの固定パスの --init-firewall claude / codex だけを許可する。
+	command := exec.Command("sudo", "/usr/local/lib/aicontainer/entrypoint", "--init-firewall", mode)
 	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := command.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "\033[0;31m[%s] ✗ Firewall initialization failed\033[0m\n", now())
 		os.Exit(1)
 	}
 	fmt.Printf("\033[0;32m[%s] ✓ Firewall initialization complete\033[0m\n", now())
+}
+
+func firewallLog(color, symbol, format string, args ...any) {
+	fmt.Printf("\033[%sm[%s] %s %s\033[0m\n", color, time.Now().Format("15:04:05"), symbol, fmt.Sprintf(format, args...))
+}
+
+func readFirewallList(filename string) ([]string, error) {
+	contents, err := os.ReadFile(filename)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(contents) == 0 {
+		return nil, nil
+	}
+	return strings.Split(strings.TrimSuffix(string(contents), "\n"), "\n"), nil
+}
+
+func validIPv4Range(value string) bool {
+	if strings.Contains(value, "/") {
+		prefix, err := netip.ParsePrefix(value)
+		// プレフィックス長の先頭ゼロも拒否し、ホスト側と同じ形式に限定する。
+		return err == nil && prefix.Addr().Is4() && strings.HasSuffix(value, "/"+strconv.Itoa(prefix.Bits()))
+	}
+	address, err := netip.ParseAddr(value)
+	return err == nil && address.Is4()
+}
+
+func firewallConfiguration(mode string) ([]string, []string, error) {
+	var domains []string
+	switch mode {
+	case "claude":
+		domains = []string{"api.anthropic.com", "platform.claude.com"}
+	case "codex":
+		domains = []string{"api.openai.com", "chatgpt.com", "auth0.openai.com", "auth.openai.com"}
+	default:
+		return nil, nil, fmt.Errorf("Unknown mode '%s'. Use 'claude' or 'codex'", mode)
+	}
+	// 許可先はホストがマウントした読み取り専用ファイルだけから追加する。
+	// sudo で再実行しても、引数や環境変数から許可先を増やせない。
+	names, err := readFirewallList(firewallDNSFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	seen := make(map[string]bool)
+	for _, domain := range domains {
+		seen[domain] = true
+	}
+	namePattern := regexp.MustCompile(`^[a-z0-9_][a-z0-9_.-]*$`)
+	for _, name := range names {
+		name = strings.ToLower(name)
+		if len(name) > 253 || !namePattern.MatchString(name) {
+			return nil, nil, fmt.Errorf("Invalid DNS name: %s", name)
+		}
+		if !seen[name] {
+			domains = append(domains, name)
+			seen[name] = true
+		}
+	}
+	ranges, err := readFirewallList(firewallIPsFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, value := range ranges {
+		if !validIPv4Range(value) {
+			return nil, nil, fmt.Errorf("allow-ip にはIPv4アドレスまたはCIDR（プレフィックス長0〜32）を指定してください: %s", value)
+		}
+	}
+	return domains, ranges, nil
+}
+
+func resolveFirewallDomain(domain string) ([]string, error) {
+	// 静的リンクした Go のリゾルバーではなく、/etc/hosts も参照する NSS を使う。
+	command := exec.Command("getent", "ahostsv4", domain)
+	command.Stderr = os.Stderr
+	output, err := command.Output()
+	if err != nil {
+		return nil, fmt.Errorf("Failed to resolve %s: %w", domain, err)
+	}
+	seen := make(map[string]bool)
+	var addresses []string
+	for _, line := range strings.Split(string(output), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		address, err := netip.ParseAddr(fields[0])
+		if err != nil || !address.Is4() {
+			return nil, fmt.Errorf("Invalid IP from name resolution for %s: %s", domain, fields[0])
+		}
+		if !seen[fields[0]] {
+			addresses = append(addresses, fields[0])
+			seen[fields[0]] = true
+		}
+	}
+	if len(addresses) == 0 {
+		return nil, fmt.Errorf("Failed to resolve %s", domain)
+	}
+	sort.Strings(addresses)
+	return addresses, nil
+}
+
+func saveFirewallHosts(domains []string, addresses map[string][]string) error {
+	const begin, end = "# BEGIN ai-container firewall", "# END ai-container firewall"
+	contents, err := os.ReadFile(firewallHostsFile)
+	if err != nil {
+		return err
+	}
+	var hosts strings.Builder
+	managed := false
+	for _, line := range strings.SplitAfter(string(contents), "\n") {
+		if line == "" {
+			continue
+		}
+		line = strings.TrimSuffix(line, "\n")
+		switch line {
+		case begin:
+			managed = true
+		case end:
+			managed = false
+		default:
+			if !managed {
+				fmt.Fprintln(&hosts, line)
+			}
+		}
+	}
+	fmt.Fprintln(&hosts, begin)
+	for _, domain := range domains {
+		for _, address := range addresses[domain] {
+			fmt.Fprintf(&hosts, "%s\t%s\n", address, domain)
+		}
+	}
+	fmt.Fprintln(&hosts, end)
+	// /etc/hosts は Docker のバインドマウントなので、rename せず同じ inode に書き込む。
+	file, err := os.OpenFile(firewallHostsFile, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(hosts.String())
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func firewallCommand(name string, args ...string) error {
+	command := exec.Command(name, args...)
+	command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	if err := command.Run(); err != nil {
+		return fmt.Errorf("%s failed: %w", name, err)
+	}
+	return nil
+}
+
+func configureFirewall(domains, ranges []string, addresses map[string][]string) error {
+	// ルールを消す前に既定値を DROP にし、再構築中も通信を制限する。
+	for _, name := range []string{"iptables", "ip6tables"} {
+		for _, args := range [][]string{
+			{"-P", "INPUT", "DROP"}, {"-P", "FORWARD", "DROP"}, {"-P", "OUTPUT", "DROP"},
+			{"-F"}, {"-X"}, {"-t", "nat", "-F"}, {"-t", "nat", "-X"},
+			{"-t", "mangle", "-F"}, {"-t", "mangle", "-X"},
+		} {
+			if err := firewallCommand(name, args...); err != nil {
+				return err
+			}
+		}
+	}
+	// 初回はセットが存在しないため、削除の失敗を無視する。
+	_ = exec.Command("ipset", "destroy", "allowed-domains").Run()
+	for _, command := range [][]string{
+		{"iptables", "-A", "INPUT", "-i", "lo", "-s", "127.0.0.1/32", "-j", "ACCEPT"},
+		{"iptables", "-A", "OUTPUT", "-o", "lo", "-d", "127.0.0.1/32", "-j", "ACCEPT"},
+		{"ip6tables", "-A", "INPUT", "-i", "lo", "-s", "::1/128", "-j", "ACCEPT"},
+		{"ip6tables", "-A", "OUTPUT", "-o", "lo", "-d", "::1/128", "-j", "ACCEPT"},
+	} {
+		if err := firewallCommand(command[0], command[1:]...); err != nil {
+			return err
+		}
+	}
+	// 許可済み IP の DNS でも別サーバーへ中継できるため、IP 許可より先に拒否する。
+	for _, name := range []string{"iptables", "ip6tables"} {
+		for _, protocol := range []string{"udp", "tcp"} {
+			if err := firewallCommand(name, "-A", "OUTPUT", "-p", protocol, "--dport", "53", "-j", "REJECT"); err != nil {
+				return err
+			}
+		}
+	}
+	// 広い CIDR でも Docker 内蔵 DNS やコンテナ自身の IP を許可しない。
+	for _, command := range [][]string{
+		{"iptables", "-A", "INPUT", "-i", "lo", "-j", "DROP"},
+		{"iptables", "-A", "OUTPUT", "-o", "lo", "-j", "REJECT", "--reject-with", "icmp-admin-prohibited"},
+		{"ipset", "create", "allowed-domains", "hash:net"},
+	} {
+		if err := firewallCommand(command[0], command[1:]...); err != nil {
+			return err
+		}
+	}
+	for _, domain := range domains {
+		for _, address := range addresses[domain] {
+			firewallLog("0;35", "ℹ", "Adding %s for %s", address, domain)
+			if err := firewallCommand("ipset", "add", "allowed-domains", address, "-exist"); err != nil {
+				return err
+			}
+		}
+	}
+	for _, value := range ranges {
+		firewallLog("0;35", "ℹ", "Adding %s for allow-ip", value)
+		entries := []string{value}
+		if strings.HasSuffix(value, "/0") {
+			// hash:net は /0 を格納できないため、IPv4 全体を 2 つの /1 に分ける。
+			entries = []string{"0.0.0.0/1", "128.0.0.0/1"}
+		}
+		for _, entry := range entries {
+			if err := firewallCommand("ipset", "add", "allowed-domains", entry, "-exist"); err != nil {
+				return err
+			}
+		}
+	}
+	// 応答も許可先の IP に限定し、既存接続による迂回を防ぐ。
+	for _, command := range [][]string{
+		{"iptables", "-A", "INPUT", "-m", "set", "--match-set", "allowed-domains", "src", "-m", "state", "--state", "ESTABLISHED", "-j", "ACCEPT"},
+		{"iptables", "-A", "OUTPUT", "-m", "set", "--match-set", "allowed-domains", "dst", "-j", "ACCEPT"},
+		{"iptables", "-A", "OUTPUT", "-j", "REJECT", "--reject-with", "icmp-admin-prohibited"},
+		{"ip6tables", "-A", "OUTPUT", "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited"},
+	} {
+		if err := firewallCommand(command[0], command[1:]...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runFirewall(mode string) error {
+	// 参考: https://github.com/anthropics/claude-code/blob/main/.devcontainer/init-firewall.sh
+	domains, ranges, err := firewallConfiguration(mode)
+	if err != nil {
+		return err
+	}
+	firewallLog("0;35", "ℹ", "Firewall mode: %s", mode)
+	firewallLog("0;35", "ℹ", "Allowed domains: %s", strings.Join(domains, " "))
+	firewallLog("0;35", "ℹ", "Allowed IP ranges: %s", strings.Join(ranges, " "))
+	const blockedDomain = "example.com"
+	addresses := make(map[string][]string)
+	var resolvedDomains []string
+	// 拒否確認用の名前も先に解決し、DNS の失敗を通信制限の成功と誤判定しない。
+	for _, domain := range append(append([]string{}, domains...), blockedDomain) {
+		if _, exists := addresses[domain]; exists {
+			continue
+		}
+		firewallLog("0;34;1", "▶", "Resolving %s...", domain)
+		ips, err := resolveFirewallDomain(domain)
+		if err != nil {
+			return err
+		}
+		addresses[domain] = ips
+		resolvedDomains = append(resolvedDomains, domain)
+	}
+	if err := saveFirewallHosts(resolvedDomains, addresses); err != nil {
+		return err
+	}
+	firewallLog("0;32", "✓", "Required names saved to /etc/hosts")
+	if err := configureFirewall(domains, ranges, addresses); err != nil {
+		return err
+	}
+	firewallLog("0;32", "✓", "Firewall configuration complete")
+	firewallLog("0;34;1", "▶", "Verifying firewall rules...")
+	blockedIP := ""
+	for _, address := range addresses[blockedDomain] {
+		if exec.Command("ipset", "test", "allowed-domains", address).Run() != nil {
+			blockedIP = address
+			break
+		}
+	}
+	if blockedIP == "" {
+		firewallLog("1;33", "⚠", "Skipping blocked-domain verification: all IPs for %s are allowed", blockedDomain)
+	} else if exec.Command("curl", "--noproxy", "*", "--connect-timeout", "5", "--resolve", blockedDomain+":443:"+blockedIP, "https://"+blockedDomain).Run() == nil {
+		return fmt.Errorf("Firewall verification failed - was able to reach https://%s", blockedDomain)
+	} else {
+		firewallLog("0;32", "✓", "Firewall verification passed - unable to reach https://%s as expected", blockedDomain)
+	}
+	verifyDomain := domains[0]
+	if err := exec.Command("curl", "--noproxy", "*", "--connect-timeout", "5", "https://"+verifyDomain).Run(); err != nil {
+		return fmt.Errorf("Firewall verification failed - unable to reach https://%s: %w", verifyDomain, err)
+	}
+	firewallLog("0;32", "✓", "Firewall verification passed - able to reach https://%s as expected", verifyDomain)
+	return nil
 }
 
 type launchProfile struct {
@@ -234,6 +530,14 @@ func main() {
 	switch {
 	case invokedAs == "claude" || invokedAs == "codex":
 		launchTool(invokedAs, args)
+	case len(args) > 0 && args[0] == "--init-firewall":
+		// sudoers の対象にする処理はファイアウォール設定だけに限定する。
+		if len(args) != 2 {
+			fail("Usage: entrypoint --init-firewall <claude|codex>", 1)
+		}
+		if err := runFirewall(args[1]); err != nil {
+			fail(err.Error(), 1)
+		}
 	case len(args) > 0 && args[0] == "--launch-profile":
 		if len(args) < 3 {
 			fail("起動プロファイルが無効か、読み込めません。", 1)

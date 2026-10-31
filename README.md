@@ -69,7 +69,7 @@ aicontainer codex
 
 プロファイルには既存ファイルの絶対パスを指定し、`aicontainer claude` または `aicontainer codex` で起動してください。ファイルを読み取り専用で渡し、コンテナ内で引数の配列と環境変数へ変換します。ファイル内容をシェルで実行したり、Docker の引数に出力したりしません。起動ログでは設定値・プロンプトを伏せ、環境変数の値は出力しません。共通システムプロンプトと既存の認証・履歴は維持します。
 
-コンテナの初期化、CLI の共通設定、起動プロファイルの読み込みは [`entrypoint.go`](docker/aicontainer/entrypoint.go) にまとめています。Dockerの起動時はファイアウォールを初期化してコマンドを実行し、`claude` / `codex` のシンボリックリンクからの起動時は共通指示と機能制限を適用します。プロファイルは同じバイナリの `--launch-profile` で読み込みます。`syscall.Exec` でコマンドへ置き換わり、入出力・シグナル・終了コードを直接引き継ぎます。
+コンテナの初期化、ファイアウォール設定、CLI の共通設定、起動プロファイルの読み込みは [`entrypoint.go`](docker/aicontainer/entrypoint.go) にまとめています。Dockerの起動時は同じバイナリの `--init-firewall claude` / `--init-firewall codex` をsudoで実行してからコマンドを起動します。sudoの許可はこの2通りの引数に限定しています。ファイアウォール設定は読み取り専用の許可リストを検証し、名前解決と `/etc/hosts` の更新、IPv4・IPv6のルール設定、疎通確認までを行います。`claude` / `codex` のシンボリックリンクからの起動時は共通指示と機能制限を適用します。プロファイルは同じバイナリの `--launch-profile` で読み込みます。`syscall.Exec` でコマンドへ置き換わり、入出力・シグナル・終了コードを直接引き継ぎます。
 
 Dockerfileでは既存のGoビルドステージで `CGO_ENABLED=0` と `-trimpath -ldflags="-s -w"` を使い、実行用イメージにバイナリを `/usr/local/lib/aicontainer/entrypoint` として配置します。
 
@@ -319,7 +319,7 @@ sh docker/aicontainer/docker-proxy/test/run.sh
 node --test test/test_dp.cjs
 ```
 
-共通指示の注入・起動設定のテストは、一時ディレクトリへGoバイナリをビルドして検証します。この動作テストにはGoとPythonが必要です。Goコンパイラが未導入の場合はバイナリを使うケースをスキップし、その旨を結果に表示します。
+共通指示の注入・起動設定・ファイアウォールのテストは、一時ディレクトリへGoバイナリをビルドして検証します。ファイアウォールのテストは専用のhostsファイルと模擬ネットワークコマンドを使い、管理者権限や外部通信なしで実行できます。この動作テストにはGoとPythonが必要です。Goコンパイラが未導入の場合はバイナリを使うケースをスキップし、その旨を結果に表示します。
 
 ```sh
 python3 -m unittest discover -s test -p 'test_*.py'
