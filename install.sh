@@ -72,7 +72,7 @@ build_base() {
 
 build_proxy() {
     print_step "Building proxy image 'yumayo-ai-proxy'..."
-    if (cd docker/docker-proxy && docker build --no-cache -t yumayo-ai-proxy .); then
+    if (cd docker/docker-proxy-server && docker build --no-cache -t yumayo-ai-proxy .); then
         print_success "Proxy image 'yumayo-ai-proxy' built successfully"
     else
         echo ""

@@ -1,6 +1,6 @@
 FROM golang:1.26-alpine AS go-builder
 WORKDIR /build
-COPY ./docker-proxy/ .
+COPY ./docker-proxy-client/ .
 RUN go mod init aicontainer-dp && \
     CGO_ENABLED=0 sh test/run.sh && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /dp ./src

@@ -312,12 +312,12 @@ dp --cwd /path/to/current-directory dotnet test
 
 更新後は `bash install.sh main` でAIイメージを再ビルドしてAIコンテナを起動し直してください。今回の変更に伴うベースイメージやプロキシイメージの再ビルドは不要です。
 
-`dp` の実装は `docker/aicontainer/docker-proxy/src/`、Goの単体テストは `docker/aicontainer/docker-proxy/test/` にあります。AIイメージのビルド時にGo用ステージでテスト・コンパイルし、`CGO_ENABLED=0` と `-trimpath -ldflags="-s -w"` で生成したバイナリだけを `/usr/local/bin/dp` にコピーします。Goのコンパイラやソースは実行用イメージに追加しません。
+クライアント `dp` の実装は `docker/aicontainer/docker-proxy-client/src/`、Goの単体テストは `docker/aicontainer/docker-proxy-client/test/` にあります。AIイメージのビルド時にGo用ステージでテスト・コンパイルし、`CGO_ENABLED=0` と `-trimpath -ldflags="-s -w"` で生成したバイナリだけを `/usr/local/bin/dp` にコピーします。Goのコンパイラやソースは実行用イメージに追加しません。
 
 転送処理のテストはLinux上でGoを使い、Dockerなしで実行できます。`test/run.sh` は非公開関数をテストできるように、実装と単体テストを一時ディレクトリへ集めて実行し、終了時に削除します。Node.jsの結合テストは、一時ディレクトリにGo版 `dp` をビルドして実行します（テストの実行にはGoとNode.jsが必要です）。
 
 ```sh
-sh docker/aicontainer/docker-proxy/test/run.sh
+sh docker/aicontainer/docker-proxy-client/test/run.sh
 node --test test/test_dp.cjs
 ```
 
@@ -364,7 +364,7 @@ docker-proxy-allow=*
 
 `python` だけなら引数の有無を問わず許可します。`python *` は少なくとも1つの引数が必要です。`*` を指定した場合も、コンテナの許可リストとAPI制限は適用されます。
 
-Goプロキシのテストは `cd docker/docker-proxy && go test main.go main_test.go` で実行できます。プロキシイメージのビルド時にも自動で実行します。
+サーバー側のGoプロキシは `docker/docker-proxy-server/` にあり、テストは `cd docker/docker-proxy-server && go test main.go main_test.go` で実行できます。プロキシイメージのビルド時にも自動で実行します。
 
 ## セキュリティ
 

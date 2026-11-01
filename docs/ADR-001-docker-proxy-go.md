@@ -69,7 +69,7 @@ AI Container ──(Unix Socket)──> Go Proxy ──(Docker Socket)──> Do
 ## 構成
 
 ```
-docker/docker-proxy/
+docker/docker-proxy-server/
   main.go          # プロキシ本体（~230行、外部依存なし）
   Dockerfile       # マルチステージビルド（golang:alpine → alpine）
   entrypoint.sh    # 許可リスト書き出し、Docker socket GID対応、非rootユーザーで起動
