@@ -1126,6 +1126,82 @@ print(directory)
                     self.assertIn("invalid format", result.stderr)
                     self.assertFalse((self.root / "docker-events.jsonl").exists())
 
+    def test_config_files_are_readonly_in_workspace_and_additional_directories(self):
+        workspace = self.root / 'workspace, 日本語 "quote" $(touch injected)'
+        workspace.mkdir()
+        additional = self.root / 'additional, 日本語 "quote"'
+        additional.mkdir()
+        names = (".aicontainer", ".aimount", ".aiignore")
+        for directory in (workspace, additional):
+            for name in names:
+                (directory / name).write_text("")
+        target = '/workspace/additional, 日本語 "quote" `touch injected`'
+        for mode in ("", ":ro", ":rw"):
+            (workspace / ".aimount").write_text(f"{additional}:{target}{mode}\n")
+            for tool in ("claude", "codex"):
+                for dump in (False, True):
+                    with self.subTest(mode=mode, tool=tool, dump=dump):
+                        args = self.run_workspace_launcher(workspace, tool, dump)
+                        self.assertIn(f"type=bind,source={workspace},target={workspace}", args)
+                        for source, destination in ((workspace, workspace), (additional, target)):
+                            for name in names:
+                                mount = f"type=bind,source={source}/{name},target={destination}/{name},readonly"
+                                self.assertEqual(args.count(mount), 1, args)
+
+    def test_missing_config_files_are_not_created_or_mounted(self):
+        for dump in (False, True):
+            with self.subTest(dump=dump):
+                args = self.run_workspace_launcher(self.root, "codex", dump)
+                for name in (".aicontainer", ".aimount", ".aiignore"):
+                    self.assertFalse((self.root / name).exists())
+                    self.assertFalse(any(f"target={self.root}/{name}" in arg for arg in args))
+
+    def test_hidden_config_files_are_not_exposed_by_readonly_mounts(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        additional = self.root / "additional"
+        additional.mkdir()
+        names = (".aicontainer", ".aimount", ".aiignore")
+        for directory in (workspace, additional):
+            (directory / ".aicontainer").write_text("")
+            (directory / ".aimount").write_text("")
+            (directory / ".aiignore").write_text("\n".join(names) + "\n")
+        hidden = workspace / "hidden"
+        hidden.mkdir()
+        for name in names:
+            (hidden / name).write_text("")
+        with (workspace / ".aiignore").open("a") as ignore:
+            ignore.write("hidden\n")
+        (workspace / ".aimount").write_text(
+            f"{additional}:/workspace/additional\n{hidden}:{hidden}\n")
+        for dump in (False, True):
+            with self.subTest(dump=dump):
+                args = self.run_workspace_launcher(workspace, "codex", dump)
+                for destination in (workspace, "/workspace/additional"):
+                    for name in names:
+                        target = f"target={destination}/{name}"
+                        mounts = [arg for arg in args if target in arg]
+                        self.assertEqual(mounts, [f"type=bind,source=/dev/null,{target},readonly"])
+                self.assertIn(f"type=tmpfs,target={hidden},tmpfs-size=0", args)
+                self.assertFalse(any(f"target={hidden}/" in arg for arg in args))
+
+    def test_explicit_config_file_mounts_override_defaults_without_duplicates(self):
+        self.config.write_text("")
+        (self.root / ".aiignore").write_text("")
+        names = (".aicontainer", ".aimount", ".aiignore")
+        for mode in ("", ":ro", ":rw"):
+            (self.root / ".aimount").write_text("".join(
+                f"{self.root}/{name}:{self.root}/{name}{mode}\n" for name in names))
+            for dump in (False, True):
+                with self.subTest(mode=mode, dump=dump):
+                    args = self.run_workspace_launcher(self.root, "codex", dump)
+                    for name in names:
+                        mount = f"type=bind,source={self.root}/{name},target={self.root}/{name}"
+                        if mode == ":ro":
+                            mount += ",readonly"
+                        mounts = [arg for arg in args if f"target={self.root}/{name}" in arg]
+                        self.assertEqual(mounts, [mount])
+
     def test_aimount_literal_relative_and_absolute_paths_are_not_shell_commands(self):
         workspace = self.root / "workspace 日本語"
         workspace.mkdir()

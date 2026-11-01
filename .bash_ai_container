@@ -129,6 +129,30 @@ __aicontainer_process_aiignore_in_dir() {
   fi
 }
 
+# マウントするディレクトリ直下の設定ファイルを読み取り専用にする。
+__aicontainer_prepare_config_mounts() {
+  local src_dir="$1"
+  local mount_dst="${2%/}"
+  local name source target ignored_path
+
+  for name in .aicontainer .aimount .aiignore; do
+    source="$src_dir/$name"
+    target="$mount_dst/$name"
+    [ -f "$source" ] || continue
+    # 明示的なファイルマウントを優先し、同じマウント先を重複させない。
+    [ -z "${AI_MOUNT_PATHS[$target]}" ] || continue
+    # 非表示にしたファイルやディレクトリの内容を再公開しない。
+    ignored_path="$target"
+    while [[ "$ignored_path" == */* ]]; do
+      [ -z "${AI_IGNORE_PATHS[$ignored_path]}" ] || break
+      ignored_path="${ignored_path%/*}"
+    done
+    [ -z "$ignored_path" ] || continue
+    AI_CONFIG_MOUNTS="$AI_CONFIG_MOUNTS \\
+    --mount $(__aicontainer_quote_mount type=bind "source=$source" "target=$target" readonly)"
+  done
+}
+
 # .aicontainer の hook を実行
 __aicontainer_run_hook() {
   local hook_name="$1"
@@ -420,9 +444,11 @@ __aicontainer_prepare_mount() {
   fi
   AI_MOUNT="$AI_MOUNT \\
     --mount $(__aicontainer_quote_mount "${mount_options[@]}")"
+  AI_MOUNT_PATHS[$dst]=1
 
   if [ -d "$src" ]; then
     __aicontainer_process_aiignore_in_dir "$src" "$dst"
+    AI_CONFIG_DIRS[$dst]="$src"
   fi
 
   __aicontainer_log_success "mount done:  $src -> $dst ($( __aicontainer_format_elapsed "$started_at"))"
@@ -607,6 +633,8 @@ aicontainer() {
 
   AI_IGNORE=""
   declare -A AI_IGNORE_PATHS
+  local -A AI_MOUNT_PATHS=()
+  local -A AI_CONFIG_DIRS=(["$(pwd)"]="$(pwd)")
 
   # ワークスペース直下の.aiignoreを処理
   local workspace_scan_started_at
@@ -667,6 +695,12 @@ aicontainer() {
       __aicontainer_prepare_mount "$src" "$dst" "$mount_mode"
     done < .aimount
   fi
+
+  local AI_CONFIG_MOUNTS=""
+  local config_dst
+  for config_dst in "${!AI_CONFIG_DIRS[@]}"; do
+    __aicontainer_prepare_config_mounts "${AI_CONFIG_DIRS[$config_dst]}" "$config_dst"
+  done
 
   # 引数チェック
   local cmd="claude --dangerously-skip-permissions --disallowedTools WebSearch,WebFetch"
@@ -832,7 +866,7 @@ aicontainer() {
     $extra_env \\
     $extra_opts \\
     --mount $workspace_mount \\
-    $session_mounts$AI_MOUNT$AI_IGNORE \\
+    $session_mounts$AI_MOUNT$AI_CONFIG_MOUNTS$AI_IGNORE \\
     $quoted_image \\
     $shell_prefix -ci $quoted_command"
 
