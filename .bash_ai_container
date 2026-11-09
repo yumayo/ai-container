@@ -780,6 +780,16 @@ aicontainer() {
 
   # dockerコマンドを構築
   local workdir="$(pwd)"
+  # 起動元のディレクトリ名を、Dockerで使えるASCIIのケバブケースに変換する。
+  local directory_slug
+  directory_slug="$(printf '%s' "${workdir##*/}" |
+    LC_ALL=C tr -cs '[:alnum:]' '-' |
+    LC_ALL=C sed -E \
+      -e 's/([A-Z]+)([A-Z][a-z])/\1-\2/g' \
+      -e 's/([a-z0-9])([A-Z])/\1-\2/g' \
+      -e 's/^-|-$//g')"
+  directory_slug="${directory_slug,,}"
+  local container_name="yumayo-ai-${directory_slug:-workspace}"
   local session_mounts=""
   local init_cmd=""
 
@@ -860,6 +870,7 @@ aicontainer() {
   printf -v quoted_command '%q' "${init_cmd}$cmd"
 
   local docker_cmd="docker run -ti --rm \\
+    --name \"$container_name\" \\
     --stop-timeout 0 \\
     $network_opts \\
     -w $quoted_workdir \\
@@ -924,7 +935,7 @@ aicontainer() {
   else
     # before-start-up hookを実行
     __aicontainer_run_hook "before-start-up" || return 1
-    __aicontainer_log_step "container start: image=$config_image public_network=dedicated (automatic name) append-network=${AICONTAINER_APPEND_NETWORKS[*]:-none}"
+    __aicontainer_log_step "container start: name=$container_name image=$config_image public_network=dedicated (automatic name) append-network=${AICONTAINER_APPEND_NETWORKS[*]:-none}"
     __aicontainer_log_info "workspace mount: $workdir -> $workdir"
     eval "$docker_cmd"
   fi

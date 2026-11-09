@@ -51,6 +51,10 @@ aicontainer codex        # Codex CLI
 aicontainer bash         # .aicontainer の tool を維持して bash を起動
 ```
 
+Dockerのコンテナ名は `yumayo-ai-{CURRENT_DIR_KEBAB_CASE}` です。起動元のディレクトリ名をケバブケースに変換し、例えば `ai-container` なら `yumayo-ai-ai-container`、`MyProject` や `my_project` なら `yumayo-ai-my-project` になります。空白・記号はハイフンにまとめ、先頭・末尾のハイフンは除去します。英数字が残らない場合は `yumayo-ai-workspace` を使います。`aicontainer dump` にも同じ名前を出力します。同じコンテナ名になるディレクトリからは同時に起動できません。
+
+反映には、ホスト側の `.bash_ai_container` を更新して読み込み直してください（コピーして利用している場合はコピー先も更新）。この変更だけならイメージの再ビルドは不要です。
+
 認証情報・チャット履歴はモードごとに `.claude.local` / `.codex.local` へ分離保存されます。
 
 アプリから起動時だけ MCP などの設定を渡す場合は、JSON ファイルを `AICONTAINER_LAUNCH_PROFILE` に指定します。プロジェクトのディレクトリで次を実行してください。既存の `.aicontainer` や AI ツールの設定ファイルは変更しません。
