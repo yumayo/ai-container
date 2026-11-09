@@ -51,7 +51,7 @@ aicontainer codex        # Codex CLI
 aicontainer bash         # .aicontainer の tool を維持して bash を起動
 ```
 
-Dockerのコンテナ名は `yumayo-ai-{CURRENT_DIR_KEBAB_CASE}` です。起動元のディレクトリ名をケバブケースに変換し、例えば `ai-container` なら `yumayo-ai-ai-container`、`MyProject` や `my_project` なら `yumayo-ai-my-project` になります。空白・記号はハイフンにまとめ、先頭・末尾のハイフンは除去します。英数字が残らない場合は `yumayo-ai-workspace` を使います。`aicontainer dump` にも同じ名前を出力します。同じコンテナ名になるディレクトリからは同時に起動できません。
+Dockerのコンテナ名は `yumayo-ai-{CURRENT_DIR_KEBAB_CASE}-{RANDOM}` です。起動元のディレクトリ名をケバブケースに変換し、末尾に小文字英数字10文字のランダム値を付けます。例えば `MyProject` や `my_project` なら `yumayo-ai-my-project-a1b2c3d4e5` のようになります。空白・記号はハイフンにまとめ、先頭・末尾のハイフンは除去します。英数字が残らない場合はディレクトリ名の部分に `workspace` を使います。起動ごとにランダム値が変わるので、同じディレクトリから複数のコンテナを同時に起動できます。`aicontainer dump` で出力したスクリプトも、実行するたびに新しいランダム値を生成します。
 
 反映には、ホスト側の `.bash_ai_container` を更新して読み込み直してください（コピーして利用している場合はコピー先も更新）。この変更だけならイメージの再ビルドは不要です。
 
