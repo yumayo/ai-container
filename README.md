@@ -51,7 +51,7 @@ aicontainer codex        # Codex CLI
 aicontainer bash         # .aicontainer の tool を維持して bash を起動
 ```
 
-Dockerのコンテナ名は `yumayo-ai-{CURRENT_DIR_KEBAB_CASE}-{RANDOM}` です。起動元のディレクトリ名をケバブケースに変換し、末尾に小文字英数字10文字のランダム値を付けます。例えば `MyProject` や `my_project` なら `yumayo-ai-my-project-a1b2c3d4e5` のようになります。空白・記号はハイフンにまとめ、先頭・末尾のハイフンは除去します。英数字が残らない場合はディレクトリ名の部分に `workspace` を使います。起動ごとにランダム値が変わるので、同じディレクトリから複数のコンテナを同時に起動できます。`aicontainer dump` で出力したスクリプトも、実行するたびに新しいランダム値を生成します。
+Dockerのコンテナ名は `yumayo-ai-{CURRENT_DIR_KEBAB_CASE}-{RANDOM}` です。起動元のディレクトリ名をケバブケースに変換し、末尾に小文字英数字10文字のランダム値を付けます。環境変数 `COMPOSE_PROJECT_NAME` が定義されている場合は、ディレクトリ名の代わりにその値を同じ規則で変換して使います。例えば `MyProject` や `my_project` なら `yumayo-ai-my-project-a1b2c3d4e5` のようになります。空白・記号はハイフンにまとめ、先頭・末尾のハイフンは除去します。英数字が残らない場合はディレクトリ名の部分に `workspace` を使います。起動ごとにランダム値が変わるので、同じディレクトリから複数のコンテナを同時に起動できます。`aicontainer dump` で出力したスクリプトも、実行するたびに新しいランダム値を生成します。
 
 反映には、ホスト側の `.bash_ai_container` を更新して読み込み直してください（コピーして利用している場合はコピー先も更新）。この変更だけならイメージの再ビルドは不要です。
 
@@ -231,7 +231,13 @@ ${API_KEY?}:/workspace/api-key
 
 ## Docker Socket Proxy（外部コンテナ連携）
 
-`bash install.sh` でプロキシイメージも更新すると、次回の AI 起動時に旧イメージのプロキシを再作成します。既存の接続用ボリュームと許可設定は引き継ぎます。
+`docker-proxy-allow` か `docker-proxy-containers` を1つでも定義すると、`aicontainer` の起動ごとに専用のプロキシを起動します。`docker-proxy-name` は廃止しました。指定しても無視し、警告を表示します。
+
+プロキシのコンテナ名は `yumayo-ai-proxy-{CURRENT_DIR_KEBAB_CASE}-{RANDOM}` です。ディレクトリ名の部分（`COMPOSE_PROJECT_NAME` があればその値）とランダム値は、対になるAIコンテナ `yumayo-ai-{CURRENT_DIR_KEBAB_CASE}-{RANDOM}` と同じものを使います。例えば `yumayo-ai-my-project-a1b2c3d4e5` と `yumayo-ai-proxy-my-project-a1b2c3d4e5` が組になります。接続用ボリュームは `{プロキシのコンテナ名}-sock` です。
+
+プロキシとボリュームは、AIコンテナの終了時に削除します。異常終了などで残った場合は、次回の起動時に回収します。プロキシには対になる専用ネットワーク名をラベル `io.yumayo.aicontainer.proxy-network` で付け、そのネットワークが存在しないものだけを削除します。専用ネットワークは、どのコンテナにも接続されず作成から5分以上たつと回収されるため、プロキシもその後の起動時に回収されます。`aicontainer dump` の出力にも同じ起動・後始末を含みます。
+
+`bash install.sh` でプロキシイメージを更新すると、次回の AI 起動時から新しいイメージを使います。旧版の `yumayo-ai-proxy-{docker-proxy-name}` は自動では削除しません。不要であれば `docker rm -f` と `docker volume rm` で削除してください。
 
 AIコンテナ内で `dp COMMAND [ARG ...]` を実行すると、`docker-proxy-containers` に登録した起動中のコンテナへ Docker Socket Proxy 経由で転送します。ローカルに同名のコマンドが存在しても、`dp npx playwright --version` のように外部コンテナで実行できます。`dp` はGoの標準ライブラリだけで実装した静的リンクのバイナリで、実行時にNode.jsやDocker CLIは不要です。既存の `docker exec` / `docker compose exec` による呼び出しも利用できます。
 
@@ -245,7 +251,7 @@ AI Container ──(Unix Socket)──> Go Proxy ──(Docker Socket)──> Do
   docker-proxy/docker.sock         403で拒否                   docker.sock
 ```
 
-AIコンテナとプロキシは、共有volumeにマウントしたUnixソケットで通信します。同じDockerネットワークに所属する必要はありません。プロキシは `--network none` で起動し、ホストのDocker EngineにもUnixソケットで接続します。旧構成で起動中のプロキシは、次回の `aicontainer` 起動時にネットワークなしの構成へ作り直します。実行先の外部コンテナは、それぞれのプロジェクトネットワークに置いたまま利用できます。
+AIコンテナとプロキシは、共有volumeにマウントしたUnixソケットで通信します。同じDockerネットワークに所属する必要はありません。プロキシは `--network none` で起動し、ホストのDocker EngineにもUnixソケットで接続します。実行先の外部コンテナは、それぞれのプロジェクトネットワークに置いたまま利用できます。
 
 ### 手順
 
@@ -258,7 +264,6 @@ docker compose up -d
 2. `.aicontainer` に設定を追加（コンテナ名はDockerの実際の名前を指定）
 
 ```
-docker-proxy-name=myproject
 docker-proxy-allow=python
 docker-proxy-allow=pytest
 docker-proxy-allow=npx playwright

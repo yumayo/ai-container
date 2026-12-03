@@ -285,6 +285,8 @@ __aicontainer_parse_config() {
       elif [ "$key" = "network" ]; then
         __aicontainer_log_error "network は append-network に変更されました。設定ファイル .aicontainer を更新してください。"
         return 1
+      elif [ "$key" = "docker-proxy-name" ]; then
+        __aicontainer_log_warning "docker-proxy-name は廃止しました。docker-proxy-allow / docker-proxy-containers の指定で自動的に起動します。設定ファイル .aicontainer から削除してください。"
       elif [ "$key" = "docker-proxy-allow" ] || [ "$key" = "docker-proxy-containers" ]; then
         value="${value#"${value%%[![:space:]]*}"}"
         value="${value%"${value##*[![:space:]]}"}"
@@ -332,57 +334,30 @@ __aicontainer_check_network_support() {
   fi
 }
 
-__aicontainer_start_proxy() {
-  local proxy_allow="${1:-}"
-  local proxy_name="yumayo-ai-proxy-${2}"
-  local proxy_volume="yumayo-ai-proxy-${2}-sock"
-  local proxy_containers="${3:-}"
-
-  # 設定と immutable image ID が一致する既存プロキシだけを再利用する。
-  if docker ps -q -f name="^${proxy_name}$" | grep -q .; then
-    local current_allow current_containers current_network current_image target_image
-    if ! current_image="$(docker inspect --format '{{.Image}}' "$proxy_name")" ||
-       ! target_image="$(docker image inspect --format '{{.Id}}' yumayo-ai-proxy)" ||
-       [ -z "$current_image" ] || [ -z "$target_image" ]; then
-      __aicontainer_log_error "docker-proxy($2): イメージを確認できません。既存コンテナを保持して起動を中止します。"
-      return 1
-    fi
-    current_allow="$(docker exec "$proxy_name" cat /etc/docker-proxy/allow.txt 2>/dev/null || true)"
-    current_containers="$(docker exec "$proxy_name" cat /etc/docker-proxy/containers.txt 2>/dev/null || true)"
-    current_network="$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$proxy_name" 2>/dev/null || true)"
-    if [ "$current_allow" = "$proxy_allow" ] && [ "$current_containers" = "$proxy_containers" ] &&
-       [ "$current_network" = none ] && [ "$current_image" = "$target_image" ]; then
-      __aicontainer_log_info "docker-proxy($2): already running"
-      return 0
-    fi
-    __aicontainer_log_warning "docker-proxy($2): config or image changed, restarting..."
-    docker stop "$proxy_name" &>/dev/null || true
-    docker rm "$proxy_name" &>/dev/null || true
+# 異常終了などで残ったプロキシとソケット用volumeを回収する。dumpにも関数ごと埋め込む。
+# プロキシは対になるセッション用ネットワークより後に作り、先に削除する。
+# そのネットワークが存在しないプロキシだけを、使われていないものとして扱う。
+__aicontainer_cleanup_unused_proxies() {
+  local candidates proxy_id proxy_name network networks
+  if ! candidates="$(docker ps -a --no-trunc --filter 'label=io.yumayo.aicontainer.proxy-network' --format '{{.ID}}|{{.Names}}|{{.Label "io.yumayo.aicontainer.proxy-network"}}')"; then
+    printf 'Warning: failed to list unused AI container proxies; skipping cleanup\n' >&2
+    return 0
   fi
-
-  __aicontainer_log_step "docker-proxy($2): starting..."
-  docker rm "$proxy_name" 2>/dev/null || true
-  docker volume create "$proxy_volume" &>/dev/null || true
-  docker run -d \
-    --name "$proxy_name" \
-    --network none \
-    -e DOCKER_PROXY_ALLOW="$proxy_allow" \
-    -e DOCKER_PROXY_CONTAINERS="$proxy_containers" \
-    -v /var/run/docker.sock:/var/run/docker.sock:ro \
-    -v "$proxy_volume":/var/run/docker-proxy \
-    yumayo-ai-proxy
-
-  # ソケット準備待ち
-  local retries=0
-  while ! docker exec "$proxy_name" test -S /var/run/docker-proxy/docker.sock 2>/dev/null; do
-    sleep 0.2
-    retries=$((retries + 1))
-    if [ $retries -ge 25 ]; then
-      __aicontainer_log_error "docker-proxy socket not ready"
-      return 1
+  while IFS='|' read -r proxy_id proxy_name network; do
+    [ -n "$proxy_id" ] || continue
+    [[ "$proxy_name" =~ ^yumayo-ai-proxy-.+-[a-z0-9]{10}$ ]] || continue
+    [[ "$network" =~ ^yumayo-ai-[a-z0-9]{10}$ ]] || continue
+    # 一覧の取得に失敗した場合は、使用中かもしれないため削除しない。
+    networks="$(docker network ls -q --filter "name=^${network}$")" || continue
+    [ -z "$networks" ] || continue
+    if docker rm -f "$proxy_id" >/dev/null; then
+      docker volume rm "$proxy_name-sock" >/dev/null 2>&1 || true
+      printf 'Removed unused AI container proxy: %s\n' "$proxy_name"
+    else
+      printf 'Warning: failed to remove unused proxy %s; continuing startup\n' "$proxy_name" >&2
     fi
-  done
-  __aicontainer_log_success "docker-proxy($2): ready"
+  done <<< "$candidates"
+  return 0
 }
 
 # 異常終了などで残った専用ネットワークを回収する。dumpにも関数ごと埋め込む。
@@ -475,7 +450,6 @@ aicontainer() {
   local -a AICONTAINER_PROXY_CONTAINERS=()
   __aicontainer_parse_config || return 1
   local config_session="${AICONTAINER_CONFIG[session]:-}"
-  local config_docker_proxy_name="${AICONTAINER_CONFIG[docker-proxy-name]:-}"
   local config_docker_proxy_allow config_docker_proxy_containers
   printf -v config_docker_proxy_allow '%s\n' "${AICONTAINER_PROXY_ALLOW[@]}"
   config_docker_proxy_allow="${config_docker_proxy_allow%$'\n'}"
@@ -773,16 +747,13 @@ aicontainer() {
   # bash内からCodexを直接起動する場合にも、起動時に選んだモードを引き継ぐ。
   extra_env="$extra_env -e AICONTAINER_CODEX_MODE=$config_codex_mode"
 
-  # docker-proxyの起動（dumpモード時はスキップ）
-  if [ -n "$config_docker_proxy_name" ] && [ "$dump_mode" != true ]; then
-    __aicontainer_start_proxy "$config_docker_proxy_allow" "$config_docker_proxy_name" "$config_docker_proxy_containers" || return 1
-  fi
-
   # dockerコマンドを構築
   local workdir="$(pwd)"
-  # 起動元のディレクトリ名を、Dockerで使えるASCIIのケバブケースに変換する。
+  # COMPOSE_PROJECT_NAME があればそれを、なければ起動元のディレクトリ名を、
+  # Dockerで使えるASCIIのケバブケースに変換する。
+  local container_name_source="${COMPOSE_PROJECT_NAME:-${workdir##*/}}"
   local directory_slug
-  directory_slug="$(printf '%s' "${workdir##*/}" |
+  directory_slug="$(printf '%s' "$container_name_source" |
     LC_ALL=C tr -cs '[:alnum:]' '-' |
     LC_ALL=C sed -E \
       -e 's/([A-Z]+)([A-Z][a-z])/\1-\2/g' \
@@ -790,6 +761,12 @@ aicontainer() {
       -e 's/^-|-$//g')"
   directory_slug="${directory_slug,,}"
   local container_name_prefix="yumayo-ai-${directory_slug:-workspace}"
+  # プロキシにもAIコンテナと同じ名前・ランダム値を使い、対になることを名前で示す。
+  local proxy_name_prefix="yumayo-ai-proxy-${directory_slug:-workspace}"
+  local proxy_enabled=false
+  if [ ${#AICONTAINER_PROXY_ALLOW[@]} -gt 0 ] || [ ${#AICONTAINER_PROXY_CONTAINERS[@]} -gt 0 ]; then
+    proxy_enabled=true
+  fi
   local session_mounts=""
   local init_cmd=""
 
@@ -831,8 +808,8 @@ aicontainer() {
   fi
 
   # docker-proxy有効時: プロキシソケットのマウントとDOCKER_HOSTを追加
-  if [ -n "$config_docker_proxy_name" ]; then
-    extra_opts="$extra_opts -v yumayo-ai-proxy-${config_docker_proxy_name}-sock:/var/run/docker-proxy"
+  if [ "$proxy_enabled" = true ]; then
+    extra_opts="$extra_opts -v \"\$aicontainer_proxy_volume\":/var/run/docker-proxy"
     extra_env="$extra_env -e DOCKER_HOST=unix:///var/run/docker-proxy/docker.sock"
     local proxy_containers_env
     printf -v proxy_containers_env '%q' "DOCKER_PROXY_CONTAINERS=$config_docker_proxy_containers"
@@ -903,19 +880,59 @@ aicontainer() {
   # dumpにも同じ準備・後始末を含める。追加ネットワークは削除しない。
   local protected_networks
   printf -v protected_networks '%q ' "${AICONTAINER_APPEND_NETWORKS[@]}"
+
+  # プロキシはセッションごとに作り、AIコンテナの終了時に削除する。
+  local proxy_cleanup_setup="" proxy_setup=""
+  if [ "$proxy_enabled" = true ]; then
+    local quoted_proxy_allow quoted_proxy_containers
+    printf -v quoted_proxy_allow '%q' "DOCKER_PROXY_ALLOW=$config_docker_proxy_allow"
+    printf -v quoted_proxy_containers '%q' "DOCKER_PROXY_CONTAINERS=$config_docker_proxy_containers"
+    proxy_cleanup_setup="$(declare -f __aicontainer_cleanup_unused_proxies)
+    __aicontainer_cleanup_unused_proxies"
+    proxy_setup="printf 'docker-proxy: starting %s\\n' \"\$aicontainer_proxy_name\" >&2
+    aicontainer_proxy_created=true
+    docker volume create --label io.yumayo.aicontainer.proxy-network=\"\$aicontainer_public_network\" \"\$aicontainer_proxy_volume\" >/dev/null || exit 1
+    docker run -d \\
+      --name \"\$aicontainer_proxy_name\" \\
+      --label io.yumayo.aicontainer.proxy-network=\"\$aicontainer_public_network\" \\
+      --network none \\
+      -e $quoted_proxy_allow \\
+      -e $quoted_proxy_containers \\
+      -v /var/run/docker.sock:/var/run/docker.sock:ro \\
+      -v \"\$aicontainer_proxy_volume\":/var/run/docker-proxy \\
+      yumayo-ai-proxy >/dev/null || exit 1
+    aicontainer_proxy_retries=0
+    while ! docker exec \"\$aicontainer_proxy_name\" test -S /var/run/docker-proxy/docker.sock 2>/dev/null; do
+      aicontainer_proxy_retries=\$((aicontainer_proxy_retries + 1))
+      if [ \"\$aicontainer_proxy_retries\" -ge 25 ]; then
+        printf 'エラー: docker-proxy のソケットが準備できませんでした: %s\\n' \"\$aicontainer_proxy_name\" >&2
+        exit 1
+      fi
+      sleep 0.2
+    done"
+  fi
   docker_cmd="(
     $network_version_check
     $(declare -f __aicontainer_cleanup_unused_networks)
     __aicontainer_cleanup_unused_networks $protected_networks
+    $proxy_cleanup_setup
     aicontainer_runtime_dir=\$(mktemp -d /tmp/aicontainer.XXXXXXXXXX) || exit 1
     aicontainer_public_network=\"yumayo-ai-\${aicontainer_runtime_dir##*.}\"
     # Docker CLIが--network name=...形式の名前を小文字に変換するため、作成時も揃える。
     aicontainer_public_network=\"\${aicontainer_public_network,,}\"
     # コンテナ名にも実行時のランダム値を使い、同じdumpの再実行でも名前を分ける。
     aicontainer_container_name=\"$container_name_prefix-\${aicontainer_public_network#yumayo-ai-}\"
+    aicontainer_proxy_name=\"$proxy_name_prefix-\${aicontainer_public_network#yumayo-ai-}\"
+    aicontainer_proxy_volume=\"\$aicontainer_proxy_name-sock\"
+    aicontainer_proxy_created=false
     aicontainer_public_network_created=false
     aicontainer_cleanup() {
       aicontainer_status=\$?
+      # プロキシは対になるネットワークより先に削除し、回収処理の判定と順序を揃える。
+      if [ \"\$aicontainer_proxy_created\" = true ]; then
+        docker rm -f \"\$aicontainer_proxy_name\" >/dev/null 2>&1 || true
+        docker volume rm \"\$aicontainer_proxy_volume\" >/dev/null || printf 'Warning: failed to remove volume %s\\n' \"\$aicontainer_proxy_volume\" >&2
+      fi
       if [ \"\$aicontainer_public_network_created\" = true ]; then
         docker network rm \"\$aicontainer_public_network\" >/dev/null || printf 'Warning: failed to remove network %s\\n' \"\$aicontainer_public_network\" >&2
       fi
@@ -926,6 +943,7 @@ aicontainer() {
     trap aicontainer_cleanup EXIT
     docker network create --driver bridge --opt com.docker.network.bridge.enable_icc=false --label io.yumayo.aicontainer.network=public \"\$aicontainer_public_network\" >/dev/null || exit 1
     aicontainer_public_network_created=true
+    $proxy_setup
     $append_network_setup
     $dns_setup
     $ips_setup
@@ -937,7 +955,9 @@ aicontainer() {
   else
     # before-start-up hookを実行
     __aicontainer_run_hook "before-start-up" || return 1
-    __aicontainer_log_step "container start: name=$container_name_prefix-<random> image=$config_image public_network=dedicated (automatic name) append-network=${AICONTAINER_APPEND_NETWORKS[*]:-none}"
+    local proxy_log=none
+    [ "$proxy_enabled" = true ] && proxy_log="$proxy_name_prefix-<random>"
+    __aicontainer_log_step "container start: name=$container_name_prefix-<random> docker-proxy=$proxy_log image=$config_image public_network=dedicated (automatic name) append-network=${AICONTAINER_APPEND_NETWORKS[*]:-none}"
     __aicontainer_log_info "workspace mount: $workdir -> $workdir"
     eval "$docker_cmd"
   fi

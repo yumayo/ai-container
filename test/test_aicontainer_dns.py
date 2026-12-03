@@ -44,6 +44,17 @@ network_state = root / "networks.json"
 networks = json.loads(network_state.read_text()) if network_state.exists() else []
 details_file = root / "network-details.json"
 network_details = json.loads(details_file.read_text()) if details_file.exists() else {}
+if args[:3] == ["network", "ls", "-q"]:
+    assert args[3] == "--filter" and args[4].startswith("name=^") and args[4].endswith("$")
+    if args[4][6:-1] in networks:
+        print("network-id")
+    sys.exit(0)
+if args[:2] == ["ps", "-a"]:
+    assert args[2:5] == ["--no-trunc", "--filter", "label=io.yumayo.aicontainer.proxy-network"]
+    proxies = root / "proxies.txt"
+    if proxies.exists():
+        print(proxies.read_text(), end="")
+    sys.exit(0)
 if args[:2] == ["network", "ls"]:
     assert args[2:] == ["--no-trunc", "--filter", "name=^yumayo-ai-", "--format", "{{.ID}}"]
     if os.environ.get("TEST_NETWORK_LIST_FAIL"):
@@ -88,27 +99,6 @@ if args[:2] == ["ps", "-aq"]:
     details = network_details[args[3].removeprefix("network=")]
     print("\\n".join(details["references"]))
     sys.exit(0)
-if args[:2] == ["image", "inspect"]:
-    assert args[2:] == ["--format", "{{.Id}}", "yumayo-ai-proxy"]
-    if os.environ.get("TEST_PROXY_TAG_IMAGE_FAIL"):
-        print("proxy image inspect failed", file=sys.stderr)
-        sys.exit(1)
-    print(os.environ.get("TEST_PROXY_TAG_IMAGE", "sha256:current-proxy"))
-    sys.exit(0)
-if args[0] == "inspect":
-    if args[args.index("--format") + 1] == "{{.Image}}":
-        if os.environ.get("TEST_PROXY_CONTAINER_IMAGE_FAIL"):
-            print("running proxy inspect failed", file=sys.stderr)
-            sys.exit(1)
-        print(os.environ.get("TEST_PROXY_CONTAINER_IMAGE", "sha256:current-proxy"))
-    else:
-        print(os.environ.get("TEST_PROXY_NETWORK", "bridge"))
-    sys.exit(0)
-if args[0] == "ps" and os.environ.get("TEST_PROXY_NETWORK"):
-    print("proxy-id")
-if args[0] == "exec" and "cat" in args:
-    print(os.environ.get("TEST_PROXY_ALLOW" if args[-1].endswith("allow.txt")
-                         else "TEST_PROXY_CONTAINERS", ""))
 if args[0] in ("ps", "rm", "volume", "exec", "stop"):
     sys.exit(0)
 if args[0] != "run":
@@ -230,7 +220,7 @@ sys.exit(int(os.environ.get("DNS_CONFIG_TEST_EXIT", "0")))
         for mode in ("", "unknown", "minimal restricted", "$(touch injected)"):
             with self.subTest(mode=mode):
                 self.config.write_text(f"codex_mode={mode}\nbefore-start-up=touch hook-ran\n"
-                                       "docker-proxy-name=example\n")
+                                       "docker-proxy-allow=pytest\n")
                 result = self.run_launcher("codex")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("codex_mode", result.stderr)
@@ -239,7 +229,7 @@ sys.exit(int(os.environ.get("DNS_CONFIG_TEST_EXIT", "0")))
                 self.assertFalse((self.root / "injected").exists())
 
     def test_old_docker_versions_fail_before_hook_proxy_or_network_creation(self):
-        self.config.write_text("append-network=project\ndocker-proxy-name=project\n"
+        self.config.write_text("append-network=project\ndocker-proxy-allow=pytest\n"
                                "before-start-up=touch hook-ran\n")
         for versions in ("27.5.1|28.0.0|1.47", "28.0.0|27.5.1|1.47", "27.5.1|27.5.1|1.47"):
             with self.subTest(versions=versions):
@@ -253,7 +243,7 @@ sys.exit(int(os.environ.get("DNS_CONFIG_TEST_EXIT", "0")))
                 self.assertFalse((self.root / "hook-ran").exists())
 
     def test_supported_docker_versions_are_checked_before_creating_resources(self):
-        self.config.write_text("append-network=project\ndocker-proxy-name=project\n")
+        self.config.write_text("append-network=project\ndocker-proxy-allow=pytest\n")
         for versions in ("28.0.0|28.0.0|1.48", "29.8.1|28.5.2|1.51", "28.0.1+vendor|28.0.0|1.48"):
             with self.subTest(versions=versions):
                 self.env["TEST_DOCKER_VERSION"] = versions
@@ -577,7 +567,7 @@ sys.exit(int(os.environ.get("DNS_CONFIG_TEST_EXIT", "0")))
                 with self.subTest(value=value, args=args):
                     self.config.write_text(f"allow-ip=192.168.1.10\nallow-ip={value}\n"
                                            "before-start-up=touch hook-ran\n"
-                                           "append-network=project\ndocker-proxy-name=project\n")
+                                           "append-network=project\ndocker-proxy-allow=pytest\n")
                     result = self.run_launcher(*args)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("allow-ip にはIPv4アドレスまたはCIDR", result.stderr)
@@ -618,7 +608,7 @@ print(directory)
         self.assert_shared_network_usage("project", created=True)
 
     def test_existing_mcp_network_is_joined_and_preserved_while_proxy_has_no_network(self):
-        self.config.write_text("append-network=project\nallow-dns=mcp-server\ndocker-proxy-name=project\n")
+        self.config.write_text("append-network=project\nallow-dns=mcp-server\ndocker-proxy-allow=pytest\n")
         self.env["TEST_EXISTING_NETWORK"] = "project"
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -748,11 +738,109 @@ print(directory)
                 self.assertIn("Ollama mode is no longer supported", result.stderr)
                 self.assertFalse((self.root / "docker-events.jsonl").exists())
 
-    def test_proxy_container_order_is_passed_to_the_ai_container(self):
-        self.config.write_text("docker-proxy-name=project\ndocker-proxy-allow=pytest\n"
+    def mock_random(self, value="AbCd0123Ef"):
+        mock = self.root / "mktemp"
+        mock.write_text(f"#!{sys.executable}\n" + f'''
+import os
+from pathlib import Path
+directory = Path(os.environ["DNS_CONFIG_TEST_DIR"]) / "aicontainer.{value}"
+directory.mkdir()
+print(directory)
+''')
+        mock.chmod(0o755)
+        return value.lower()
+
+    def test_proxy_is_disabled_without_allow_or_containers(self):
+        self.config.write_text("allow-dns=example.com\n")
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.root / "proxy-calls.json").exists())
+        args = json.loads(self.calls.read_text())["args"]
+        self.assertFalse(any(arg.startswith("DOCKER_HOST=") for arg in args))
+        self.assertFalse(any(event[0] == "volume" for event in self.docker_events()))
+
+    def test_proxy_starts_when_either_allow_or_containers_is_defined(self):
+        for config in ("docker-proxy-allow=pytest\n", "docker-proxy-containers=app\n"):
+            with self.subTest(config=config):
+                proxy_calls = self.root / "proxy-calls.json"
+                if proxy_calls.exists():
+                    proxy_calls.unlink()
+                self.config.write_text(config)
+                result = self.run_launcher()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(proxy_calls.exists())
+                self.assertIn("DOCKER_HOST=unix:///var/run/docker-proxy/docker.sock",
+                              json.loads(self.calls.read_text())["args"])
+
+    def test_proxy_name_shares_the_ai_container_name_and_random_value(self):
+        random = self.mock_random()
+        workspace = self.root / "My_Project"
+        workspace.mkdir()
+        (workspace / ".aicontainer").write_text("docker-proxy-allow=pytest\n")
+        for compose, slug in ((None, "my-project"), ("Compose_Name", "compose-name")):
+            with self.subTest(compose=compose):
+                (self.root / "docker-events.jsonl").unlink(missing_ok=True)
+                if compose is None:
+                    self.env.pop("COMPOSE_PROJECT_NAME", None)
+                else:
+                    self.env["COMPOSE_PROJECT_NAME"] = compose
+                result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer', "test", str(LAUNCHER)],
+                                        cwd=workspace, env=self.env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                ai_args = json.loads(self.calls.read_text())["args"]
+                proxy_args = json.loads((self.root / "proxy-calls.json").read_text())["args"]
+                proxy = f"yumayo-ai-proxy-{slug}-{random}"
+                self.assertEqual(ai_args[ai_args.index("--name") + 1], f"yumayo-ai-{slug}-{random}")
+                self.assertEqual(proxy_args[proxy_args.index("--name") + 1], proxy)
+                self.assertIn(f"io.yumayo.aicontainer.proxy-network=yumayo-ai-{random}", proxy_args)
+                self.assertIn(f"{proxy}-sock:/var/run/docker-proxy", proxy_args)
+                self.assertIn(f"{proxy}-sock:/var/run/docker-proxy", ai_args)
+                events = self.docker_events()
+                # セッション終了時にプロキシとvolumeを削除する。
+                self.assertIn(["rm", "-f", proxy], events)
+                self.assertIn(["volume", "rm", f"{proxy}-sock"], events)
+                self.assertLess(events.index(["rm", "-f", proxy]),
+                                events.index(["network", "rm", f"yumayo-ai-{random}"]))
+
+    def test_proxy_is_removed_when_ai_container_fails(self):
+        random = self.mock_random()
+        self.config.write_text("docker-proxy-allow=pytest\n")
+        self.env["DNS_CONFIG_TEST_EXIT"] = "7"
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        events = self.docker_events()
+        self.assertTrue(any(event[:2] == ["rm", "-f"] and event[2].endswith(random) for event in events))
+        self.assertTrue(any(event[:2] == ["volume", "rm"] for event in events))
+
+    def test_deprecated_proxy_name_warns_and_does_not_enable_proxy(self):
+        self.config.write_text("docker-proxy-name=project\n")
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("docker-proxy-name は廃止しました", result.stdout + result.stderr)
+        self.assertFalse((self.root / "proxy-calls.json").exists())
+
+    def test_unused_proxies_are_removed_only_when_their_session_network_is_gone(self):
+        self.config.write_text("docker-proxy-allow=pytest\n")
+        (self.root / "networks.json").write_text(json.dumps(["yumayo-ai-alive00001"]))
+        (self.root / "proxies.txt").write_text(
+            "id-gone|yumayo-ai-proxy-app-gone000001|yumayo-ai-gone000001\n"
+            "id-alive|yumayo-ai-proxy-app-alive00001|yumayo-ai-alive00001\n"
+            "id-other|unrelated|yumayo-ai-gone000002\n")
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events = self.docker_events()
+        self.assertIn(["rm", "-f", "id-gone"], events)
+        self.assertIn(["volume", "rm", "yumayo-ai-proxy-app-gone000001-sock"], events)
+        self.assertNotIn(["rm", "-f", "id-alive"], events)
+        self.assertNotIn(["rm", "-f", "id-other"], events)
+
+    def test_proxy_container_order_is_passed_to_the_ai_container_in_dump(self):
+        self.config.write_text("docker-proxy-allow=pytest\n"
                                "docker-proxy-containers=tools\ndocker-proxy-containers=app\n")
         result = self.run_launcher("dump")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # dump自体ではプロキシを起動せず、出力したスクリプトの実行時に起動する。
+        self.assertFalse((self.root / "docker-events.jsonl").exists())
         command = result.stdout[result.stdout.index("(\n"):]
         execution = subprocess.run(["bash"], input=command, cwd=self.root, env=self.env,
                                    text=True, capture_output=True)
@@ -760,11 +848,12 @@ print(directory)
         args = json.loads(self.calls.read_text())["args"]
         self.assertIn("DOCKER_HOST=unix:///var/run/docker-proxy/docker.sock", args)
         self.assertIn("DOCKER_PROXY_CONTAINERS=tools\napp", args)
-        self.assertIn("yumayo-ai-proxy-project-sock:/var/run/docker-proxy", args)
+        proxy_args = json.loads((self.root / "proxy-calls.json").read_text())["args"]
+        volume = proxy_args[proxy_args.index("--name") + 1] + "-sock"
+        self.assertIn(f"{volume}:/var/run/docker-proxy", args)
 
     def test_repeated_proxy_definitions_reach_both_containers_without_shell_expansion(self):
-        self.config.write_text("docker-proxy-name=project\r\n"
-                               "docker-proxy-allow=python*\r\n"
+        self.config.write_text("docker-proxy-allow=python*\r\n"
                                "docker-proxy-allow='npx playwright*'\r\n"
                                "docker-proxy-allow=tool --items=a,b\r\n"
                                "docker-proxy-allow=tool $(touch injected) `touch injected`\r\n"
@@ -775,100 +864,27 @@ print(directory)
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         proxy_args = json.loads((self.root / "proxy-calls.json").read_text())["args"]
-        self.assertEqual(proxy_args[proxy_args.index("--name") + 1], "yumayo-ai-proxy-project")
         self.assertEqual(proxy_args[proxy_args.index("--network") + 1], "none")
-        self.assertIn("yumayo-ai-proxy-project-sock:/var/run/docker-proxy", proxy_args)
         self.assertIn("DOCKER_PROXY_ALLOW=python*\nnpx playwright*\ntool --items=a,b\n"
                       "tool $(touch injected) `touch injected`", proxy_args)
         self.assertIn("DOCKER_PROXY_CONTAINERS=tools\napp", proxy_args)
+        self.assertEqual(proxy_args[-1], "yumayo-ai-proxy")
         ai_args = json.loads(self.calls.read_text())["args"]
-        self.assertIn("yumayo-ai-proxy-project-sock:/var/run/docker-proxy", ai_args)
         self.assertIn("DOCKER_PROXY_CONTAINERS=tools\napp", ai_args)
         self.assertFalse((self.root / "injected").exists())
 
-    def test_running_proxy_on_bridge_is_recreated_without_network(self):
-        self.config.write_text("docker-proxy-name=project\ndocker-proxy-allow=pytest\n"
-                               "docker-proxy-containers=tools\n")
-        self.env.update(TEST_PROXY_NETWORK="bridge", TEST_PROXY_ALLOW="pytest",
-                        TEST_PROXY_CONTAINERS="tools")
-        result = self.run_launcher()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(["stop", "yumayo-ai-proxy-project"], self.docker_events())
-        proxy_args = json.loads((self.root / "proxy-calls.json").read_text())["args"]
-        self.assertEqual(proxy_args[proxy_args.index("--network") + 1], "none")
-        self.assertIn("yumayo-ai-proxy-project-sock:/var/run/docker-proxy", proxy_args)
-
-    def test_running_proxy_without_network_is_reused(self):
-        self.config.write_text("docker-proxy-name=project\ndocker-proxy-allow=pytest\n"
-                               "docker-proxy-containers=tools\n")
-        self.env.update(TEST_PROXY_NETWORK="none", TEST_PROXY_ALLOW="pytest",
-                        TEST_PROXY_CONTAINERS="tools", TEST_PROXY_TAG_IMAGE="sha256:same-proxy",
-                        TEST_PROXY_CONTAINER_IMAGE="sha256:same-proxy")
-        result = self.run_launcher()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse((self.root / "proxy-calls.json").exists())
-        self.assertNotIn(["stop", "yumayo-ai-proxy-project"], self.docker_events())
-        self.assertIn(["inspect", "--format", "{{.Image}}", "yumayo-ai-proxy-project"], self.docker_events())
-        self.assertIn(["image", "inspect", "--format", "{{.Id}}", "yumayo-ai-proxy"], self.docker_events())
-        self.assertIn("DOCKER_HOST=unix:///var/run/docker-proxy/docker.sock",
-                      json.loads(self.calls.read_text())["args"])
-
-    def test_rebuilt_proxy_image_replaces_running_container_and_reuses_socket_volume(self):
-        self.config.write_text("docker-proxy-name=project\ndocker-proxy-allow=pytest\n"
-                               "docker-proxy-containers=tools\n")
-        self.env.update(TEST_PROXY_NETWORK="none", TEST_PROXY_ALLOW="pytest",
-                        TEST_PROXY_CONTAINERS="tools", TEST_PROXY_TAG_IMAGE="sha256:new-proxy",
-                        TEST_PROXY_CONTAINER_IMAGE="sha256:old-proxy")
-        result = self.run_launcher()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        events = self.docker_events()
-        self.assertIn(["stop", "yumayo-ai-proxy-project"], events)
-        self.assertIn(["rm", "yumayo-ai-proxy-project"], events)
-        self.assertLess(events.index(["image", "inspect", "--format", "{{.Id}}", "yumayo-ai-proxy"]),
-                        events.index(["stop", "yumayo-ai-proxy-project"]))
-        self.assertFalse(any(event[:2] == ["volume", "rm"] for event in events))
-        proxy_args = json.loads((self.root / "proxy-calls.json").read_text())["args"]
-        self.assertEqual(proxy_args[proxy_args.index("--network") + 1], "none")
-        self.assertIn("yumayo-ai-proxy-project-sock:/var/run/docker-proxy", proxy_args)
-        self.assertIn("DOCKER_PROXY_ALLOW=pytest", proxy_args)
-        self.assertIn("DOCKER_PROXY_CONTAINERS=tools", proxy_args)
-        self.assertEqual(proxy_args[-1], "yumayo-ai-proxy")
-
-    def test_proxy_image_lookup_failure_preserves_running_container_and_fails(self):
-        self.config.write_text("docker-proxy-name=project\ndocker-proxy-allow=pytest\n"
-                               "docker-proxy-containers=tools\n")
-        self.env.update(TEST_PROXY_NETWORK="none", TEST_PROXY_ALLOW="pytest", TEST_PROXY_CONTAINERS="tools")
-        keys = ("TEST_PROXY_TAG_IMAGE_FAIL", "TEST_PROXY_CONTAINER_IMAGE_FAIL",
-                "TEST_PROXY_TAG_IMAGE", "TEST_PROXY_CONTAINER_IMAGE")
-        for key, value in ((keys[0], "1"), (keys[1], "1"), (keys[2], ""), (keys[3], "")):
-            with self.subTest(failure=key):
-                for reset in keys:
-                    self.env.pop(reset, None)
-                self.env[key] = value
-                events_path = self.root / "docker-events.jsonl"
-                if events_path.exists():
-                    events_path.unlink()
-                result = self.run_launcher()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("イメージ", result.stdout + result.stderr)
-                events = self.docker_events()
-                self.assertFalse(any(event[0] in ("stop", "rm", "run", "volume") for event in events))
-                self.assertFalse(self.calls.exists())
-                self.assertFalse((self.root / "proxy-calls.json").exists())
-
-    def test_undefined_proxy_lists_are_passed_as_empty_values(self):
-        self.config.write_text("docker-proxy-name=project\n")
+    def test_undefined_proxy_list_is_passed_as_empty_value(self):
+        self.config.write_text("docker-proxy-containers=app\n")
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         proxy_args = json.loads((self.root / "proxy-calls.json").read_text())["args"]
         self.assertIn("DOCKER_PROXY_ALLOW=", proxy_args)
-        self.assertIn("DOCKER_PROXY_CONTAINERS=", proxy_args)
-        self.assertIn("DOCKER_PROXY_CONTAINERS=", json.loads(self.calls.read_text())["args"])
+        self.assertIn("DOCKER_PROXY_CONTAINERS=app", proxy_args)
 
     def test_proxy_definitions_are_reset_between_launches_in_the_same_shell(self):
-        self.config.write_text("docker-proxy-name=project\ndocker-proxy-allow=*\n"
+        self.config.write_text("docker-proxy-allow=*\n"
                                "docker-proxy-containers=old\n")
-        updated = ("docker-proxy-name=project\ndocker-proxy-allow=pytest\n"
+        updated = ("docker-proxy-allow=pytest\n"
                    "docker-proxy-containers=tools\n")
         result = subprocess.run(["bash", "-c",
                                  'source "$1"; aicontainer || exit; '

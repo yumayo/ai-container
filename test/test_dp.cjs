@@ -387,7 +387,7 @@ test('a disabled or non-Unix proxy reports configuration guidance without execut
   for (const host of ['', 'tcp://localhost:2375']) {
     const result = await run(['node', '--version'], { env: { DOCKER_HOST: host } });
     assert.equal(result.code, 125);
-    assert.match(result.stderr, /dp:.*docker-proxy-name/);
+    assert.match(result.stderr, /dp:.*docker-proxy-allow/);
     assert.equal(result.stdout, '');
   }
   assert.equal(calls.length, 0);

@@ -312,7 +312,7 @@ func run(args []string) (int, error) {
 	}
 	host := os.Getenv("DOCKER_HOST")
 	if !strings.HasPrefix(host, "unix:///") {
-		return 0, errors.New("Docker プロキシが設定されていません。.aicontainer に docker-proxy-name を設定し、aicontainer を起動し直してください（DOCKER_HOST は unix:///... 形式で指定します）。")
+		return 0, errors.New("Docker プロキシが設定されていません。.aicontainer に docker-proxy-allow / docker-proxy-containers を設定し、aicontainer を起動し直してください（DOCKER_HOST は unix:///... 形式で指定します）。")
 	}
 	client := dockerClient{socketPath: strings.TrimPrefix(host, "unix://")}
 	var containers []struct{ Names []string }

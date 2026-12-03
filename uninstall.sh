@@ -51,24 +51,26 @@ print_header
 # Step 1: proxyコンテナの停止・削除、ボリューム・イメージの削除
 print_step "Step 1/4: Cleaning up proxy resources..."
 
-PROXY_NAME="yumayo-ai-proxy"
-PROXY_VOLUME="yumayo-ai-proxy-sock"
 PROXY_IMAGE="yumayo-ai-proxy"
 
-if docker ps -aq -f name="^${PROXY_NAME}$" | grep -q .; then
-    print_info "Stopping proxy container '$PROXY_NAME'..."
-    docker stop "$PROXY_NAME" &>/dev/null || true
-    docker rm "$PROXY_NAME" &>/dev/null || true
-    print_success "Proxy container '$PROXY_NAME' removed"
+# プロキシは起動ごとに yumayo-ai-proxy-<名前>-<ランダム値> で作るため、前方一致でまとめて削除する。
+PROXY_CONTAINERS="$(docker ps -aq --filter 'name=^yumayo-ai-proxy' 2>/dev/null || true)"
+if [ -n "$PROXY_CONTAINERS" ]; then
+    print_info "Removing proxy containers..."
+    # shellcheck disable=SC2086
+    docker rm -f $PROXY_CONTAINERS &>/dev/null || true
+    print_success "Proxy containers removed"
 else
-    print_info "Proxy container '$PROXY_NAME' not found. Skipping..."
+    print_info "Proxy containers not found. Skipping..."
 fi
 
-if docker volume inspect "$PROXY_VOLUME" &>/dev/null; then
-    docker volume rm "$PROXY_VOLUME" &>/dev/null || true
-    print_success "Proxy volume '$PROXY_VOLUME' removed"
+PROXY_VOLUMES="$(docker volume ls -q --filter 'name=^yumayo-ai-proxy' 2>/dev/null || true)"
+if [ -n "$PROXY_VOLUMES" ]; then
+    # shellcheck disable=SC2086
+    docker volume rm $PROXY_VOLUMES &>/dev/null || true
+    print_success "Proxy volumes removed"
 else
-    print_info "Proxy volume '$PROXY_VOLUME' not found. Skipping..."
+    print_info "Proxy volumes not found. Skipping..."
 fi
 
 if docker image inspect "$PROXY_IMAGE" &>/dev/null; then
