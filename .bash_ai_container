@@ -27,20 +27,22 @@ __aicontainer_format_elapsed() {
   printf '%d.%03ds' $((elapsed_ms / 1000)) $((elapsed_ms % 1000))
 }
 
+# ログは標準エラーに出し、dump の標準出力をスクリプトだけにする。
+# 設定値を含むログがスクリプトに混ざると、実行時にコマンドとして解釈されるため。
 __aicontainer_log_step() {
-  echo -e "${__AICONTAINER_BLUE}${__AICONTAINER_BOLD}[$(__aicontainer_now)] ▶ $1${__AICONTAINER_NC}"
+  echo -e "${__AICONTAINER_BLUE}${__AICONTAINER_BOLD}[$(__aicontainer_now)] ▶ $1${__AICONTAINER_NC}" >&2
 }
 
 __aicontainer_log_success() {
-  echo -e "${__AICONTAINER_GREEN}[$(__aicontainer_now)] ✓ $1${__AICONTAINER_NC}"
+  echo -e "${__AICONTAINER_GREEN}[$(__aicontainer_now)] ✓ $1${__AICONTAINER_NC}" >&2
 }
 
 __aicontainer_log_info() {
-  echo -e "${__AICONTAINER_MAGENTA}[$(__aicontainer_now)] ℹ $1${__AICONTAINER_NC}"
+  echo -e "${__AICONTAINER_MAGENTA}[$(__aicontainer_now)] ℹ $1${__AICONTAINER_NC}" >&2
 }
 
 __aicontainer_log_warning() {
-  echo -e "${__AICONTAINER_YELLOW}[$(__aicontainer_now)] ⚠ $1${__AICONTAINER_NC}"
+  echo -e "${__AICONTAINER_YELLOW}[$(__aicontainer_now)] ⚠ $1${__AICONTAINER_NC}" >&2
 }
 
 __aicontainer_log_error() {

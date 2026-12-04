@@ -881,6 +881,22 @@ print(directory)
         self.assertIn("DOCKER_PROXY_ALLOW=", proxy_args)
         self.assertIn("DOCKER_PROXY_CONTAINERS=app", proxy_args)
 
+    def test_dump_stdout_is_only_the_script_and_config_values_are_not_executed(self):
+        self.config.write_text("docker-proxy-allow=$(touch injected)\n"
+                               "custom=`touch injected`\n"
+                               "allow-dns=example.com\n")
+        result = self.run_launcher("dump")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # 設定値を含むログは標準エラーに出し、保存したスクリプトに混ぜない。
+        self.assertTrue(result.stdout.startswith("("), result.stdout[:200])
+        self.assertIn("config:", result.stderr)
+        script = self.root / "dumped.sh"
+        script.write_text(result.stdout)
+        execution = subprocess.run(["bash", str(script)], cwd=self.root, env=self.env,
+                                   text=True, capture_output=True)
+        self.assertEqual(execution.returncode, 0, execution.stdout + execution.stderr)
+        self.assertFalse((self.root / "injected").exists())
+
     def test_proxy_definitions_are_reset_between_launches_in_the_same_shell(self):
         self.config.write_text("docker-proxy-allow=*\n"
                                "docker-proxy-containers=old\n")
