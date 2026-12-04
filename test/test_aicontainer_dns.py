@@ -49,11 +49,15 @@ if args[:3] == ["network", "ls", "-q"]:
     if args[4][6:-1] in networks:
         print("network-id")
     sys.exit(0)
-if args[:2] == ["ps", "-a"]:
-    assert args[2:5] == ["--no-trunc", "--filter", "label=io.yumayo.aicontainer.proxy-network"]
-    proxies = root / "proxies.txt"
-    if proxies.exists():
-        print(proxies.read_text(), end="")
+proxies_file = root / "proxies.json"
+proxies = json.loads(proxies_file.read_text()) if proxies_file.exists() else {}
+if args[:2] == ["ps", "-aq"] and args[2:] == ["--no-trunc", "--filter", "label=io.yumayo.aicontainer.proxy-network"]:
+    print("\\n".join(proxies))
+    sys.exit(0)
+if args[0] == "inspect" and args[-1] in proxies:
+    assert args[1] == "--format"
+    name, network = proxies[args[-1]]
+    print(f"/{name}|{network}")
     sys.exit(0)
 if args[:2] == ["network", "ls"]:
     assert args[2:] == ["--no-trunc", "--filter", "name=^yumayo-ai-", "--format", "{{.ID}}"]
@@ -822,17 +826,31 @@ print(directory)
     def test_unused_proxies_are_removed_only_when_their_session_network_is_gone(self):
         self.config.write_text("docker-proxy-allow=pytest\n")
         (self.root / "networks.json").write_text(json.dumps(["yumayo-ai-alive00001"]))
-        (self.root / "proxies.txt").write_text(
-            "id-gone|yumayo-ai-proxy-app-gone000001|yumayo-ai-gone000001\n"
-            "id-alive|yumayo-ai-proxy-app-alive00001|yumayo-ai-alive00001\n"
-            "id-other|unrelated|yumayo-ai-gone000002\n")
+        gone, alive, other = "a" * 64, "b" * 64, "c" * 64
+        (self.root / "proxies.json").write_text(json.dumps({
+            gone: ["yumayo-ai-proxy-app-gone000001", "yumayo-ai-gone000001"],
+            alive: ["yumayo-ai-proxy-app-alive00001", "yumayo-ai-alive00001"],
+            other: ["unrelated", "yumayo-ai-gone000002"],
+        }))
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         events = self.docker_events()
-        self.assertIn(["rm", "-f", "id-gone"], events)
+        self.assertIn(["rm", "-f", gone], events)
         self.assertIn(["volume", "rm", "yumayo-ai-proxy-app-gone000001-sock"], events)
-        self.assertNotIn(["rm", "-f", "id-alive"], events)
-        self.assertNotIn(["rm", "-f", "id-other"], events)
+        self.assertNotIn(["rm", "-f", alive], events)
+        self.assertNotIn(["rm", "-f", other], events)
+
+    def test_proxy_label_with_newline_cannot_target_another_container(self):
+        self.config.write_text("docker-proxy-allow=pytest\n")
+        attacker, victim = "a" * 64, "d" * 64
+        (self.root / "proxies.json").write_text(json.dumps({
+            attacker: ["yumayo-ai-proxy-db-bbbbbbbbbb",
+                       f"x\n{victim}|yumayo-ai-proxy-db-bbbbbbbbbb|yumayo-ai-cccccccccc"],
+        }))
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        removed = [event for event in self.docker_events() if event[:2] == ["rm", "-f"]]
+        self.assertFalse(any(event[2] in (attacker, victim) for event in removed), removed)
 
     def test_proxy_container_order_is_passed_to_the_ai_container_in_dump(self):
         self.config.write_text("docker-proxy-allow=pytest\n"

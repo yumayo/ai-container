@@ -340,15 +340,20 @@ __aicontainer_check_network_support() {
 # プロキシは対になるセッション用ネットワークより後に作り、先に削除する。
 # そのネットワークが存在しないプロキシだけを、使われていないものとして扱う。
 __aicontainer_cleanup_unused_proxies() {
-  local candidates proxy_id proxy_name network networks
-  if ! candidates="$(docker ps -a --no-trunc --filter 'label=io.yumayo.aicontainer.proxy-network' --format '{{.ID}}|{{.Names}}|{{.Label "io.yumayo.aicontainer.proxy-network"}}')"; then
+  local candidates proxy_id details proxy_name network networks
+  # 一覧はIDだけを取得する。名前やラベルを区切り文字付きで読むと、
+  # 改行を含むラベル値で別のコンテナIDの行を差し込まれるため。
+  if ! candidates="$(docker ps -aq --no-trunc --filter 'label=io.yumayo.aicontainer.proxy-network')"; then
     printf 'Warning: failed to list unused AI container proxies; skipping cleanup\n' >&2
     return 0
   fi
-  while IFS='|' read -r proxy_id proxy_name network; do
-    [ -n "$proxy_id" ] || continue
-    [[ "$proxy_name" =~ ^yumayo-ai-proxy-.+-[a-z0-9]{10}$ ]] || continue
-    [[ "$network" =~ ^yumayo-ai-[a-z0-9]{10}$ ]] || continue
+  while IFS= read -r proxy_id; do
+    [[ "$proxy_id" =~ ^[0-9a-f]{64}$ ]] || continue
+    # 名前とラベルはIDごとに取り直し、値全体を厳密に検証する。
+    details="$(docker inspect --format '{{.Name}}|{{index .Config.Labels "io.yumayo.aicontainer.proxy-network"}}' "$proxy_id" 2>/dev/null)" || continue
+    [[ "$details" =~ ^/(yumayo-ai-proxy-[a-z0-9-]+-[a-z0-9]{10})\|(yumayo-ai-[a-z0-9]{10})$ ]] || continue
+    proxy_name="${BASH_REMATCH[1]}"
+    network="${BASH_REMATCH[2]}"
     # 一覧の取得に失敗した場合は、使用中かもしれないため削除しない。
     networks="$(docker network ls -q --filter "name=^${network}$")" || continue
     [ -z "$networks" ] || continue
