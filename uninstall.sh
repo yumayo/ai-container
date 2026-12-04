@@ -53,22 +53,34 @@ print_step "Step 1/4: Cleaning up proxy resources..."
 
 PROXY_IMAGE="yumayo-ai-proxy"
 
-# プロキシは起動ごとに yumayo-ai-proxy-<名前>-<ランダム値> で作るため、前方一致でまとめて削除する。
-PROXY_CONTAINERS="$(docker ps -aq --filter 'name=^yumayo-ai-proxy' 2>/dev/null || true)"
+# プロキシは起動ごとに yumayo-ai-proxy-<名前>-<ランダム値> で作る。
+# 旧版の yumayo-ai-proxy / yumayo-ai-proxy-<名前> も含め、区切りのハイフンまで一致するものだけを削除する。
+# yumayo-ai-proxyfoo のような無関係な名前は対象にしない。
+PROXY_NAME_PATTERN='^yumayo-ai-proxy(-[A-Za-z0-9_.-]+)?$'
+
+PROXY_CONTAINERS="$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "$PROXY_NAME_PATTERN" || true)"
 if [ -n "$PROXY_CONTAINERS" ]; then
     print_info "Removing proxy containers..."
-    # shellcheck disable=SC2086
-    docker rm -f $PROXY_CONTAINERS &>/dev/null || true
-    print_success "Proxy containers removed"
+    while IFS= read -r proxy_container; do
+        if docker rm -f "$proxy_container" &>/dev/null; then
+            print_success "Proxy container '$proxy_container' removed"
+        else
+            print_error "Failed to remove proxy container '$proxy_container'"
+        fi
+    done <<< "$PROXY_CONTAINERS"
 else
     print_info "Proxy containers not found. Skipping..."
 fi
 
-PROXY_VOLUMES="$(docker volume ls -q --filter 'name=^yumayo-ai-proxy' 2>/dev/null || true)"
+PROXY_VOLUMES="$(docker volume ls -q 2>/dev/null | grep -E "$PROXY_NAME_PATTERN" || true)"
 if [ -n "$PROXY_VOLUMES" ]; then
-    # shellcheck disable=SC2086
-    docker volume rm $PROXY_VOLUMES &>/dev/null || true
-    print_success "Proxy volumes removed"
+    while IFS= read -r proxy_volume; do
+        if docker volume rm "$proxy_volume" &>/dev/null; then
+            print_success "Proxy volume '$proxy_volume' removed"
+        else
+            print_error "Failed to remove proxy volume '$proxy_volume'"
+        fi
+    done <<< "$PROXY_VOLUMES"
 else
     print_info "Proxy volumes not found. Skipping..."
 fi
