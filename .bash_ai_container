@@ -155,15 +155,78 @@ __aicontainer_add_ignore_entry() {
   fi
 }
 
+# スラッシュ区切りのパスを字句的に正規化する（空要素と . を除き、末尾の / を取る）。
+# .. を含むパスはシンボリックリンクを解決しないと位置が決まらないため、失敗を返す。
+# 結果は REPLY に入れる。コマンド置換は末尾の改行を落とし、別のパスになるため使わない。
+__aicontainer_clean_relative_path() {
+  REPLY=""
+  # read は改行で止まるため、パラメーター展開で区切る。
+  local rest="$1/" part cleaned=""
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    rest="${rest#*/}"
+    case "$part" in
+      ''|.) continue ;;
+      ..) return 1 ;;
+    esac
+    cleaned+="${cleaned:+/}$part"
+  done
+  REPLY="$cleaned"
+}
+
+# 絶対パスを Docker と同じく字句的に正規化する（.. は1つ上の要素を取り除く）。
+# マウント先の比較に使い、書き方が違うだけの同じパスを同一として扱う。結果は REPLY に入れる。
+__aicontainer_clean_absolute_path() {
+  local rest="${1#/}/" part
+  local -a parts=()
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    rest="${rest#*/}"
+    case "$part" in
+      ''|.) ;;
+      ..) [ ${#parts[@]} -eq 0 ] || unset 'parts[${#parts[@]}-1]' ;;
+      *) parts+=("$part") ;;
+    esac
+  done
+  local IFS=/
+  REPLY="/${parts[*]}"
+}
+
+# find の -path に渡すため、グロブの特殊文字をエスケープする。結果は REPLY に入れる。
+__aicontainer_escape_find_pattern() {
+  local pattern="$1"
+  pattern="${pattern//\\/\\\\}"
+  pattern="${pattern//\*/\\*}"
+  pattern="${pattern//\?/\\?}"
+  pattern="${pattern//\[/\\[}"
+  REPLY="$pattern"
+}
+
 # .aiignoreファイルを処理（base_dirとmount_dstを指定）
+# 非表示にしたディレクトリは、find が返す形のパスで AI_IGNORE_SCAN_SKIP に記録し、
+# 以降の .aiignore の探索から外す。
 __aicontainer_process_aiignore_file() {
   local aiignore_file="$1"
   local base_dir="$2"
   local mount_dst="$3"
+  local REPLY
+
+  # 読めない .aiignore を飛ばすと、非表示にすべきものが見えてしまう。
+  # シンボリックリンクは、AI が仕込むとリンク先のホストのファイルが読み取り専用マウントで
+  # コンテナへ渡り、リンク自体も書き換えられるため受け付けない。
+  if [ -L "$aiignore_file" ]; then
+    __aicontainer_log_error ".aiignore にシンボリックリンクは使えないため、起動を中止します: $aiignore_file"
+    return 1
+  fi
+  if [ ! -f "$aiignore_file" ] || [ ! -r "$aiignore_file" ]; then
+    __aicontainer_log_error ".aiignore を読めないため、起動を中止します: $aiignore_file"
+    return 1
+  fi
 
   __aicontainer_log_info ".aiignore を適用します: $aiignore_file"
 
-  local aiignore_dir="$(dirname "$aiignore_file")"
+  # dirname は末尾の改行を落とすため、パラメーター展開で取り出す。
+  local aiignore_dir="${aiignore_file%/*}"
 
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
@@ -181,47 +244,146 @@ __aicontainer_process_aiignore_file() {
     local host_full_path="$aiignore_dir/$line"
 
     # マウント先でのパスを計算
-    local rel_path="${host_full_path#$base_dir}"
+    local rel_path="${host_full_path#"$base_dir"}"
     rel_path="${rel_path#/}"
-    local container_path="$mount_dst/$rel_path"
+    # Docker はマウント先を字句的に正規化して比べるため、書き方の違いで重複させない。
+    __aicontainer_clean_absolute_path "$mount_dst/$rel_path"
+    local container_path="$REPLY"
+    local scan_rel=""
+    __aicontainer_clean_relative_path "$rel_path" && scan_rel="$REPLY"
 
     __aicontainer_add_ignore_entry "$host_full_path" "$container_path" "$container_path"
+
+    # 実体のディレクトリだけを探索から外す。シンボリックリンクは find がたどらない。
+    if [ -n "$scan_rel" ] && [ -d "$host_full_path" ] && [ ! -L "$host_full_path" ]; then
+      AI_IGNORE_SCAN_SKIP["${base_dir%/}/$scan_rel"]=1
+    fi
   done < "$aiignore_file"
 }
 
-# ディレクトリ直下の.aiignoreを処理
+# ディレクトリ配下の.aiignoreを再帰的に処理する。
+# 浅い階層から順に処理し、非表示にしたディレクトリの中は探索しない。
+# 非表示のディレクトリはコンテナ内で空に見えるため、その中の .aiignore は効果がない。
 __aicontainer_process_aiignore_in_dir() {
   local src_dir="$1"
   local mount_dst="$2"
-  local aiignore_file="$src_dir/.aiignore"
+  local base="${src_dir%/}"
+  [ -n "$base" ] || base="/"
+  # 非表示はこのマウント先にだけ効くため、探索から外す一覧はマウントごとに分ける。
+  local -A AI_IGNORE_SCAN_SKIP=()
 
-  if [ -f "$aiignore_file" ]; then
-    __aicontainer_process_aiignore_file "$aiignore_file" "$src_dir" "$mount_dst"
+  # 直下の .aiignore を先に適用し、そこで非表示にしたディレクトリを探索から外す。
+  if [ -e "$base/.aiignore" ] || [ -L "$base/.aiignore" ]; then
+    __aicontainer_process_aiignore_file "$base/.aiignore" "$base" "$mount_dst" || return 1
   fi
+
+  # .git も中身はコンテナから見え、AI が非表示のディレクトリを移せるため探索する。
+  local -a prune_args=(-false)
+  local skip_path REPLY
+  for skip_path in "${!AI_IGNORE_SCAN_SKIP[@]}"; do
+    [[ "$skip_path" == "${base%/}/"* ]] || continue
+    __aicontainer_escape_find_pattern "$skip_path"
+    prune_args+=(-o -path "$REPLY")
+  done
+
+  # 階層の深さを先頭に付けて並べ、親ディレクトリの .aiignore を先に処理する。
+  # パスは NUL 区切りで扱い、改行を含む名前でも取りこぼさない。
+  local -a found=()
+  local entry find_status=""
+  while IFS= read -r -d '' entry; do
+    if [[ "$entry" == status:* ]]; then
+      find_status="${entry#status:}"
+      continue
+    fi
+    # 直下の .aiignore は適用済み。
+    [ "$entry" = "${base%/}/.aiignore" ] && continue
+    found+=("$entry")
+  done < <(
+    find "$base" -mindepth 1 \( "${prune_args[@]}" \) -prune -o -name .aiignore ! -type d -print0
+    printf 'status:%s\0' "$?"
+  )
+  if [ "$find_status" != 0 ]; then
+    __aicontainer_log_error "$base 配下を最後まで確認できなかったため、起動を中止します。読めないディレクトリは .aiignore で非表示にしてください"
+    return 1
+  fi
+
+  local aiignore_file dir slashes ancestor rel source_path
+  local -a sorted=()
+  while IFS= read -r -d '' entry; do
+    sorted+=("${entry#* }")
+  done < <(
+    for aiignore_file in "${found[@]}"; do
+      slashes="${aiignore_file//[^\/]/}"
+      printf '%06d %s\0' "${#slashes}" "$aiignore_file"
+    done | LC_ALL=C sort -z
+  )
+
+  for aiignore_file in "${sorted[@]}"; do
+    # 先に処理した .aiignore で非表示になったディレクトリの中は読まない。
+    dir="${aiignore_file%/*}"
+    ancestor="$dir"
+    while [ "${#ancestor}" -gt "${#base}" ]; do
+      [ -z "${AI_IGNORE_SCAN_SKIP[$ancestor]}" ] || continue 2
+      ancestor="${ancestor%/*}"
+    done
+    __aicontainer_process_aiignore_file "$aiignore_file" "$base" "$mount_dst" || return 1
+    # 下層の .aiignore も、AI が書き換えて次回の起動で非表示を外せないよう読み取り専用にする。
+    rel="${aiignore_file#"$base"}"
+    # Docker のバインドマウント元は絶対パスで渡す。
+    source_path="$aiignore_file"
+    [[ "$source_path" == /* ]] || source_path="$PWD/${source_path#./}"
+    AI_IGNORE_FILE_MOUNTS["${mount_dst%/}/${rel#/}"]="$source_path"
+    AI_IGNORE_FILE_MOUNT_BASES["${mount_dst%/}/${rel#/}"]="${mount_dst%/}"
+  done
 }
 
 # マウントするディレクトリ直下の設定ファイルを読み取り専用にする。
 __aicontainer_prepare_config_mounts() {
   local src_dir="$1"
   local mount_dst="${2%/}"
-  local name source target ignored_path
+  local name
 
   for name in .aicontainer .aimount .aiignore; do
-    source="$src_dir/$name"
-    target="$mount_dst/$name"
-    [ -f "$source" ] || continue
-    # 明示的なファイルマウントを優先し、同じマウント先を重複させない。
-    [ -z "${AI_MOUNT_PATHS[$target]}" ] || continue
-    # 非表示にしたファイルやディレクトリの内容を再公開しない。
-    ignored_path="$target"
-    while [[ "$ignored_path" == */* ]]; do
-      [ -z "${AI_IGNORE_PATHS[$ignored_path]}" ] || break
-      ignored_path="${ignored_path%/*}"
-    done
-    [ -z "$ignored_path" ] || continue
-    AI_CONFIG_MOUNTS="$AI_CONFIG_MOUNTS \\
-    --mount $(__aicontainer_quote_mount type=bind "source=$source" "target=$target" readonly)"
+    __aicontainer_add_config_mount "$src_dir/$name" "$mount_dst/$name"
   done
+}
+
+# 設定ファイル1つを読み取り専用でマウントする。
+__aicontainer_add_config_mount() {
+  local source="$1" target="$2" ignored_path
+  [ -f "$source" ] || return 0
+  # シンボリックリンクをマウントすると、リンク先のホストのファイルがコンテナへ渡る。
+  if [ -L "$source" ]; then
+    __aicontainer_log_warning "シンボリックリンクの設定ファイルは読み取り専用にしません: $source"
+    return 0
+  fi
+  # 明示的なファイルマウントを優先し、同じマウント先を重複させない。
+  [ -z "${AI_MOUNT_PATHS[$target]}" ] || return 0
+  # 直下の設定ファイルと重複させない。
+  [ -z "${AI_CONFIG_MOUNT_TARGETS[$target]}" ] || return 0
+  # 非表示にしたファイルやディレクトリの内容を再公開しない。
+  ignored_path="$target"
+  while [[ "$ignored_path" == */* ]]; do
+    [ -z "${AI_IGNORE_PATHS[$ignored_path]}" ] || break
+    ignored_path="${ignored_path%/*}"
+  done
+  [ -z "$ignored_path" ] || return 0
+  # 途中のディレクトリもシンボリックリンクを解決した実パスでマウントする。
+  # 起動直前にも同じ実パスのままか確かめ、AI がスキャン後に差し替えたものを渡さない。
+  local real_source quoted_source
+  if ! real_source="$(realpath -e -- "$source")" || [ ! -f "$real_source" ]; then
+    __aicontainer_log_warning "設定ファイルの実パスを確認できないため、読み取り専用にしません: $source"
+    return 0
+  fi
+  printf -v quoted_source '%q' "$real_source"
+  AI_CONFIG_MOUNT_TARGETS[$target]=1
+  AI_CONFIG_MOUNT_CHECKS+="
+    if [ \"\$(realpath -e -- $quoted_source 2>/dev/null)\" != $quoted_source ] || [ ! -f $quoted_source ]; then
+      __aicontainer_runtime_log error \"設定ファイルがスキャン後に変わったため、起動を中止します: \"$quoted_source
+      exit 1
+    fi"
+  AI_CONFIG_MOUNTS="$AI_CONFIG_MOUNTS \\
+    --mount $(__aicontainer_quote_mount type=bind "source=$real_source" "target=$target" readonly)"
 }
 
 # .aicontainer の hook を実行
@@ -497,6 +659,12 @@ __aicontainer_prepare_mount() {
   local src="$1"
   local dst="$2"
   local mode="${3:-rw}"
+  # Docker と同じく正規化し、末尾の / などで重なりの判定を外さない。
+  local REPLY
+  if [[ "$dst" == /* ]]; then
+    __aicontainer_clean_absolute_path "$dst"
+    dst="$REPLY"
+  fi
   local -a mount_options=(type=bind "source=$src" "target=$dst")
   local started_at
 
@@ -513,7 +681,7 @@ __aicontainer_prepare_mount() {
   AI_MOUNT_PATHS[$dst]=1
 
   if [ -d "$src" ]; then
-    __aicontainer_process_aiignore_in_dir "$src" "$dst"
+    __aicontainer_process_aiignore_in_dir "$src" "$dst" || return 1
     AI_CONFIG_DIRS[$dst]="$src"
   fi
 
@@ -724,14 +892,15 @@ aicontainer() {
 
   AI_IGNORE=""
   declare -A AI_IGNORE_PATHS
+  local -A AI_IGNORE_FILE_MOUNTS=() AI_IGNORE_FILE_MOUNT_BASES=()
   local -A AI_MOUNT_PATHS=()
   local -A AI_CONFIG_DIRS=(["$(pwd)"]="$(pwd)")
 
-  # ワークスペース直下の.aiignoreを処理
+  # ワークスペース配下の.aiignoreを再帰的に処理
   local workspace_scan_started_at
   workspace_scan_started_at="$(__aicontainer_now_ms)"
   __aicontainer_log_step "ワークスペースの .aiignore を確認します: $(pwd)"
-  __aicontainer_process_aiignore_in_dir "." "$(pwd)"
+  __aicontainer_process_aiignore_in_dir "." "$(pwd)" || return 1
   __aicontainer_log_success "ワークスペースを確認しました ($(__aicontainer_format_elapsed "$workspace_scan_started_at"))"
 
   AI_MOUNT=""
@@ -783,14 +952,26 @@ aicontainer() {
       fi
 
       src="$(realpath "$src")"
-      __aicontainer_prepare_mount "$src" "$dst" "$mount_mode"
+      __aicontainer_prepare_mount "$src" "$dst" "$mount_mode" || return 1
     done < .aimount
   fi
 
-  local AI_CONFIG_MOUNTS=""
+  local AI_CONFIG_MOUNTS="" AI_CONFIG_MOUNT_CHECKS=""
+  local -A AI_CONFIG_MOUNT_TARGETS=()
   local config_dst
   for config_dst in "${!AI_CONFIG_DIRS[@]}"; do
     __aicontainer_prepare_config_mounts "${AI_CONFIG_DIRS[$config_dst]}" "$config_dst"
+  done
+  local config_parent config_base
+  for config_dst in "${!AI_IGNORE_FILE_MOUNTS[@]}"; do
+    # 別のマウントが重なる場所では、そのマウントの中身を上書きしない。
+    config_base="${AI_IGNORE_FILE_MOUNT_BASES[$config_dst]}"
+    config_parent="${config_dst%/*}"
+    while [ "${#config_parent}" -gt "${#config_base}" ]; do
+      [ -z "${AI_MOUNT_PATHS[$config_parent]}" ] || continue 2
+      config_parent="${config_parent%/*}"
+    done
+    __aicontainer_add_config_mount "${AI_IGNORE_FILE_MOUNTS[$config_dst]}" "$config_dst"
   done
 
   # 引数チェック
@@ -1066,6 +1247,7 @@ aicontainer() {
     $append_network_setup
     $dns_setup
     $ips_setup
+    $AI_CONFIG_MOUNT_CHECKS
     __aicontainer_runtime_log step \"AIコンテナを起動します: \$aicontainer_container_name\"
     $docker_cmd
   )"

@@ -1371,6 +1371,225 @@ print(directory)
                         self.assertIn(f"type=tmpfs,target={mount_target}/{entries[0]},tmpfs-size=0", args)
                         self.assertIn(f"type=bind,source=/dev/null,target={mount_target}/{entries[1]},readonly", args)
 
+    def test_nested_aiignore_files_are_applied_recursively(self):
+        workspace = self.root / "workspace [glob] *?"
+        additional = self.root / "additional"
+        self.env["MOUNT_SOURCE"] = str(additional)
+        for root in (workspace, additional):
+            nested = root / "a" / "b [x]" / "line\nbreak"
+            nested.mkdir(parents=True)
+            (nested / "secret.txt").write_text("secret")
+            (nested / ".aiignore").write_text("secret.txt\n")
+        (workspace / ".aimount").write_text("$MOUNT_SOURCE:/workspace/additional\n")
+        for dump in (False, True):
+            with self.subTest(dump=dump):
+                args = self.run_workspace_launcher(workspace, "codex", dump)
+                for destination in (str(workspace), "/workspace/additional"):
+                    target = f"{destination}/a/b [x]/line\nbreak/secret.txt"
+                    self.assertIn(f"type=bind,source=/dev/null,target={target},readonly", args)
+
+    def test_aiignore_in_hidden_directories_is_not_scanned_but_git_is(self):
+        workspace = self.root / "workspace"
+        hidden = workspace / "vendor [1]"
+        nested_hidden = workspace / "sub" / "build"
+        for directory in (hidden / "pkg", nested_hidden / "pkg", workspace / ".git" / "pkg",
+                          workspace / "sub" / "build-other"):
+            directory.mkdir(parents=True)
+            (directory / "secret.txt").write_text("secret")
+            (directory / ".aiignore").write_text("secret.txt\n")
+        (workspace / ".aiignore").write_text("vendor [1]\n")
+        (workspace / "sub" / ".aiignore").write_text("./build/\n")
+        # 非表示のディレクトリの中は読めなくても探索しないため、起動できる。
+        os.chmod(hidden, 0)
+        self.addCleanup(os.chmod, hidden, 0o755)
+        args = self.run_workspace_launcher(workspace, "codex", False)
+        self.assertIn(f"type=tmpfs,target={workspace}/vendor [1],tmpfs-size=0", args)
+        self.assertIn(f"type=tmpfs,target={workspace}/sub/build,tmpfs-size=0", args)
+        self.assertIn(f"type=bind,source=/dev/null,target={workspace}/sub/build-other/secret.txt,readonly", args)
+        # .git の中身はコンテナから見え、非表示のディレクトリを移せるため探索する。
+        self.assertIn(f"type=bind,source=/dev/null,target={workspace}/.git/pkg/secret.txt,readonly", args)
+        for skipped in ("vendor [1]/pkg", "sub/build/pkg"):
+            self.assertFalse(any(f"target={workspace}/{skipped}/" in arg for arg in args), skipped)
+
+    def test_newlines_in_directory_names_do_not_prune_other_directories(self):
+        workspace = self.root / "workspace"
+        for name in ("p\nq", "p", "trail\n"):
+            (workspace / name / "h" / "pkg").mkdir(parents=True)
+            (workspace / name / "h" / "pkg" / ".aiignore").write_text("secret.txt\n")
+            (workspace / name / "h" / "pkg" / "secret.txt").write_text("secret")
+        (workspace / "p\nq" / ".aiignore").write_text("h\n")
+        (workspace / "trail\n" / ".aiignore").write_text("h\n")
+        args = self.run_workspace_launcher(workspace, "codex", False)
+        for name in ("p\nq", "trail\n"):
+            self.assertIn(f"type=tmpfs,target={workspace}/{name}/h,tmpfs-size=0", args)
+            self.assertFalse(any(f"target={workspace}/{name}/h/" in arg for arg in args), name)
+        self.assertIn(f"type=bind,source=/dev/null,target={workspace}/p/h/pkg/secret.txt,readonly", args)
+
+    def test_nested_aiignore_files_are_readonly_unless_hidden_or_overlapped(self):
+        workspace = self.root / "workspace"
+        additional = self.root / "additional"
+        for directory in (workspace / "sub", workspace / "hidden", workspace / "over",
+                          additional / "deep"):
+            directory.mkdir(parents=True)
+            (directory / ".aiignore").write_text("secret\n")
+        (workspace / ".aiignore").write_text("hidden\n")
+        (workspace / ".aimount").write_text(
+            f"{additional}:/workspace/additional\n{additional}:{workspace}/over\n")
+        for dump in (False, True):
+            with self.subTest(dump=dump):
+                args = self.run_workspace_launcher(workspace, "codex", dump)
+                for source, target in ((workspace / "sub", workspace / "sub"),
+                                       (additional / "deep", "/workspace/additional/deep"),
+                                       (additional / "deep", f"{workspace}/over/deep")):
+                    mount = f"type=bind,source={source}/.aiignore,target={target}/.aiignore,readonly"
+                    self.assertEqual(args.count(mount), 1, args)
+                self.assertFalse(any(f"target={workspace}/hidden/.aiignore" in arg for arg in args))
+                # .aimount で重ねた場所に、ワークスペース側の .aiignore を被せない。
+                self.assertFalse(any(f"source={workspace}/over/.aiignore" in arg for arg in args))
+
+    def test_prune_list_of_one_mount_does_not_skip_another_mount(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        data = self.root / "data"
+        (data / "big" / "inner").mkdir(parents=True)
+        (data / ".aiignore").write_text("big/inner\n")
+        (data / "big" / "inner" / ".aiignore").write_text("secret\n")
+        (data / "big" / "inner" / "secret").write_text("secret")
+        (workspace / ".aimount").write_text(f"{data}:/mnt/data\n{data}/big:/mnt/big\n")
+        args = self.run_workspace_launcher(workspace, "codex", False)
+        self.assertIn("type=tmpfs,target=/mnt/data/big/inner,tmpfs-size=0", args)
+        self.assertIn("type=bind,source=/dev/null,target=/mnt/big/inner/secret,readonly", args)
+
+    def test_symlinked_aiignore_aborts_before_docker(self):
+        workspace = self.root / "workspace"
+        (workspace / "sub").mkdir(parents=True)
+        (workspace / "rules").write_text("key\n")
+        for path in (workspace / "sub" / ".aiignore", workspace / ".aiignore"):
+            with self.subTest(path=path):
+                # リンク先のホストのファイルをマウントさせない。
+                path.symlink_to(workspace / "rules")
+                try:
+                    result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer codex',
+                                             "test", str(LAUNCHER)], cwd=workspace, env=self.env,
+                                            text=True, capture_output=True, timeout=10)
+                finally:
+                    path.unlink()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("シンボリックリンクは使えない", result.stderr)
+                self.assertFalse(self.calls.exists())
+
+    def test_dump_aborts_when_config_file_is_swapped_after_scan(self):
+        workspace = self.root / 'workspace "q" $(touch injected)'
+        (workspace / "x").mkdir(parents=True)
+        (workspace / "x" / ".aiignore").write_text("secret\n")
+        secret = self.root / "id_rsa"
+        secret.write_text("secret")
+        result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer dump codex',
+                                 "test", str(LAUNCHER)], cwd=workspace, env=self.env,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        script = result.stdout[result.stdout.index("(\n"):]
+        for swap in ("file", "parent"):
+            with self.subTest(swap=swap):
+                if swap == "file":
+                    (workspace / "x" / ".aiignore").unlink()
+                    (workspace / "x" / ".aiignore").symlink_to(secret)
+                else:
+                    (workspace / "x" / ".aiignore").unlink()
+                    (workspace / "x").rename(workspace / "moved")
+                    (workspace / "elsewhere").mkdir()
+                    (workspace / "elsewhere" / ".aiignore").symlink_to(secret)
+                    (workspace / "x").symlink_to("elsewhere")
+                execution = subprocess.run(["bash"], input=script, cwd=workspace, env=self.env,
+                                           text=True, capture_output=True, timeout=10)
+                self.assertNotEqual(execution.returncode, 0)
+                self.assertIn("スキャン後に変わった", execution.stderr)
+                self.assertFalse(self.calls.exists())
+                self.assertFalse((workspace / "injected").exists())
+
+    def test_symlinked_config_files_are_not_mounted(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        secret = self.root / "id_rsa"
+        secret.write_text("secret")
+        (workspace / ".aimount").symlink_to(self.root / "empty")
+        (self.root / "empty").write_text("")
+        args = self.run_workspace_launcher(workspace, "codex", False)
+        self.assertFalse(any(f"target={workspace}/.aimount" in arg for arg in args))
+
+    def test_parent_relative_entries_are_cleaned_like_docker(self):
+        workspace = self.root / "workspace"
+        for directory in ("b", "c"):
+            (workspace / directory).mkdir(parents=True)
+        (workspace / "c" / ".aiignore").write_text("secret\n")
+        (workspace / "b" / ".aiignore").write_text("../c\n")
+        args = self.run_workspace_launcher(workspace, "codex", False)
+        self.assertIn(f"type=tmpfs,target={workspace}/c,tmpfs-size=0", args)
+        # 非表示のディレクトリの中に読み取り専用マウントを作らない。
+        self.assertFalse(any(f"target={workspace}/c/" in arg for arg in args))
+
+    def test_aimount_target_with_trailing_slash_is_treated_as_overlap(self):
+        workspace = self.root / "workspace"
+        (workspace / "x" / "sub").mkdir(parents=True)
+        (workspace / "x" / "sub" / ".aiignore").write_text("secret\n")
+        other = self.root / "other"
+        other.mkdir()
+        (workspace / ".aimount").write_text(f"{other}:{workspace}//x/\n")
+        args = self.run_workspace_launcher(workspace, "codex", False)
+        self.assertIn(f"type=bind,source={other},target={workspace}/x", args)
+        self.assertFalse(any(f"target={workspace}/x/sub/.aiignore" in arg for arg in args))
+
+    def test_same_path_written_differently_is_hidden_once(self):
+        workspace = self.root / "workspace"
+        (workspace / "sub" / "x").mkdir(parents=True)
+        (workspace / ".aiignore").write_text("sub//x/\n./sub/x\n")
+        (workspace / "sub" / ".aiignore").write_text("x\n")
+        args = self.run_workspace_launcher(workspace, "codex", False)
+        targets = [arg for arg in args if arg.startswith(f"type=tmpfs,target={workspace}/sub/x")]
+        self.assertEqual(targets, [f"type=tmpfs,target={workspace}/sub/x,tmpfs-size=0"])
+
+    def test_broken_or_unreadable_aiignore_aborts_before_docker(self):
+        workspace = self.root / "workspace"
+        (workspace / "a").mkdir(parents=True)
+        (workspace / "z").mkdir()
+        (workspace / "z" / ".aiignore").write_text("x\n")
+        cases = [("dangling nested", workspace / "a" / ".aiignore", "symlink"),
+                 ("dangling root", workspace / ".aiignore", "symlink")]
+        if os.geteuid() != 0:
+            cases.append(("unreadable nested", workspace / "a" / ".aiignore", "chmod"))
+        for name, path, kind in cases:
+            with self.subTest(case=name):
+                if kind == "symlink":
+                    path.symlink_to("missing")
+                else:
+                    path.write_text("x\n")
+                    os.chmod(path, 0)
+                try:
+                    result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer codex',
+                                             "test", str(LAUNCHER)], cwd=workspace, env=self.env,
+                                            text=True, capture_output=True, timeout=10)
+                finally:
+                    path.unlink()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("起動を中止します", result.stderr)
+                self.assertFalse(self.calls.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root は権限のないディレクトリも読める")
+    def test_unreadable_directory_aborts_before_docker(self):
+        workspace = self.root / "workspace"
+        locked = workspace / "locked"
+        locked.mkdir(parents=True)
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o755)
+        for command in (("codex",), ("dump", "codex")):
+            with self.subTest(command=command):
+                result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer "${@:2}"',
+                                         "test", str(LAUNCHER), *command], cwd=workspace,
+                                        env=self.env, text=True, capture_output=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("最後まで確認できなかった", result.stderr)
+                self.assertFalse(self.calls.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
