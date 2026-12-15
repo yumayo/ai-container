@@ -371,7 +371,7 @@ sys.exit(int(os.environ.get("DNS_CONFIG_TEST_EXIT", "0")))
         create_index = next(i for i, event in enumerate(events) if event[:2] == ["network", "create"])
         for network_id, network in details.items():
             self.assertLess(events.index(["network", "rm", network_id]), create_index)
-            self.assertIn(network["name"], result.stdout)
+            self.assertIn(network["name"], result.stderr)
         self.assertEqual(json.loads((self.root / "networks.json").read_text()), [])
 
     def test_startup_preserves_shared_unrelated_and_referenced_networks(self):
@@ -432,7 +432,7 @@ sys.exit(int(os.environ.get("DNS_CONFIG_TEST_EXIT", "0")))
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
         network_id, network = next(iter(details.items()))
         self.assertIn(["network", "rm", network_id], self.docker_events())
-        self.assertIn("continuing startup", result.stderr)
+        self.assertIn("起動を続けます", result.stderr)
         self.assertEqual(json.loads((self.root / "networks.json").read_text()), [network["name"]])
         self.assertTrue(self.calls.exists())
 
@@ -907,13 +907,71 @@ print(directory)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         # 設定値を含むログは標準エラーに出し、保存したスクリプトに混ぜない。
         self.assertTrue(result.stdout.startswith("("), result.stdout[:200])
-        self.assertIn("config:", result.stderr)
+        self.assertIn("docker-proxy-allow = ", result.stderr)
         script = self.root / "dumped.sh"
         script.write_text(result.stdout)
         execution = subprocess.run(["bash", str(script)], cwd=self.root, env=self.env,
                                    text=True, capture_output=True)
         self.assertEqual(execution.returncode, 0, execution.stdout + execution.stderr)
         self.assertFalse((self.root / "injected").exists())
+
+    def test_startup_log_hides_env_values_and_neutralizes_control_characters(self):
+        secret = "s3cr3t-value"
+        self.config.write_text(f"env=API_TOKEN={secret}\nenv=PASSTHROUGH\n"
+                               "custom=a\x1b]0;title\x07b\nallow-dns=postgres\n")
+        (self.root / ".env").write_text(f"DOTENV_SECRET={secret}\n")
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(secret, result.stdout + result.stderr)
+        self.assertIn("API_TOKEN（値は非表示）", result.stderr)
+        self.assertIn("PASSTHROUGH（ホストの値を引き継ぎ）", result.stderr)
+        self.assertIn("DOTENV_SECRET", result.stderr)
+        # 設定値の制御文字で端末のタイトルや表示を書き換えさせない。
+        self.assertIn("custom = a?]0;title?b", result.stderr)
+        self.assertNotIn("\x07", result.stderr)
+        self.assertIn("起動設定", result.stderr)
+        self.assertIn("許可DNS: postgres", result.stderr)
+        self.assertRegex(result.stderr, r"AIコンテナを起動します: yumayo-ai-[a-z0-9-]+-[a-z0-9]{10}")
+
+    def test_startup_log_neutralizes_c1_controls_in_any_locale(self):
+        # 不正なUTF-8を混ぜると、ロケール依存の照合ではC1のCSIが残る。
+        self.config.write_bytes(b"custom=a\xc2\x9b2Jb\xff\n")
+        for locale in ("C", "C.UTF-8"):
+            with self.subTest(locale=locale):
+                self.env["LC_ALL"] = locale
+                try:
+                    result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer', "test", str(LAUNCHER)],
+                                            cwd=self.root, env=self.env, capture_output=True)
+                finally:
+                    del self.env["LC_ALL"]
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(b"\xc2\x9b", result.stderr)
+                if locale == "C":
+                    # UTF-8ロケールでは、不正なUTF-8の行を設定として読み込まない。
+                    self.assertIn(b"custom = a?2Jb", result.stderr)
+                # 設定の解析を経ずに、各ログ関数の置き換えを直接確かめる。
+                for function in ("__aicontainer_log_info", "__aicontainer_log_detail", "__aicontainer_runtime_log info"):
+                    direct = subprocess.run(
+                        ["bash", "-c", 'source "$1"; $2 "$3"', "test", str(LAUNCHER), function,
+                         b"a\xc2\x9b2J\xc2\x9d\xff \xe6\x97\xa5"],
+                        env=dict(self.env, LC_ALL=locale), capture_output=True)
+                    self.assertNotIn(b"\xc2\x9b", direct.stderr)
+                    self.assertNotIn(b"\xc2\x9d", direct.stderr)
+                    self.assertIn(b"a?2J?\xff \xe6\x97\xa5", direct.stderr)
+
+    def test_aimount_expansion_error_does_not_show_other_environment_values(self):
+        (self.root / ".aimount").write_text("${UNDEFINED_FOR_TEST:?$LEAK_FOR_TEST}:/mnt\n")
+        self.env["LEAK_FOR_TEST"] = "s3cr3t-value"
+        result = self.run_launcher()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("environment variable error", result.stderr)
+        self.assertNotIn("s3cr3t-value", result.stdout + result.stderr)
+
+    def test_startup_log_does_not_show_command_arguments(self):
+        result = self.run_launcher("bash", "-c", "echo TOKEN=s3cr3t-value")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("s3cr3t-value", result.stdout + result.stderr)
+        self.assertIn("ツール: 引数で指定したコマンド", result.stderr)
 
     def test_proxy_definitions_are_reset_between_launches_in_the_same_shell(self):
         self.config.write_text("docker-proxy-allow=*\n"
