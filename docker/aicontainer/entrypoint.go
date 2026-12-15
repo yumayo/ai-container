@@ -37,19 +37,34 @@ func initializeFirewall() {
 		mode = "claude"
 	}
 	now := func() string { return time.Now().Format("15:04:05") }
-	fmt.Printf("\033[0;34m\033[1m[%s] ▶ Initializing firewall (mode: %s)...\033[0m\n", now(), mode)
+	started := time.Now()
+	fmt.Printf("\033[0;34m\033[1m[%s] ▶ ファイアウォールを初期化します（モード: %s）\033[0m\n", now(), mode)
 	// sudoers はこの固定パスの --init-firewall claude / codex だけを許可する。
 	command := exec.Command("sudo", "/usr/local/lib/aicontainer/entrypoint", "--init-firewall", mode)
 	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := command.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "\033[0;31m[%s] ✗ Firewall initialization failed\033[0m\n", now())
+		fmt.Fprintf(os.Stderr, "\033[0;31m[%s] ✗ ファイアウォールを初期化できませんでした。AIコンテナの起動を中止します\033[0m\n", now())
 		os.Exit(1)
 	}
-	fmt.Printf("\033[0;32m[%s] ✓ Firewall initialization complete\033[0m\n", now())
+	fmt.Printf("\033[0;32m[%s] ✓ ファイアウォールを初期化しました (%.3fs)\033[0m\n", now(), time.Since(started).Seconds())
 }
 
-func firewallLog(color, symbol, format string, args ...any) {
-	fmt.Printf("\033[%sm[%s] %s %s\033[0m\n", color, time.Now().Format("15:04:05"), symbol, fmt.Sprintf(format, args...))
+// ファイアウォールの進行状況は、開始行の下に時刻の幅だけ字下げした枠線で表示する。
+// 表示する値は検証済みのドメイン名・IPv4アドレスだけにする。
+const firewallIndent = "           "
+
+func firewallTree(branch, format string, args ...any) {
+	fmt.Printf("%s\033[0;36m%s\033[0m %s\n", firewallIndent, branch, fmt.Sprintf(format, args...))
+}
+
+func firewallItem(format string, args ...any) { firewallTree("├─", format, args...) }
+
+func firewallSubItem(format string, args ...any) { firewallTree("│   ", format, args...) }
+
+func firewallLast(format string, args ...any) { firewallTree("└─", format, args...) }
+
+func firewallCheck(format string, args ...any) {
+	firewallSubItem("\033[0;32m✓\033[0m "+format, args...)
 }
 
 func readFirewallList(filename string) ([]string, error) {
@@ -100,7 +115,7 @@ func firewallConfiguration(mode string) ([]string, []string, error) {
 	for _, name := range names {
 		name = strings.ToLower(name)
 		if len(name) > 253 || !namePattern.MatchString(name) {
-			return nil, nil, fmt.Errorf("Invalid DNS name: %s", name)
+			return nil, nil, fmt.Errorf("Invalid DNS name: %q", name)
 		}
 		if !seen[name] {
 			domains = append(domains, name)
@@ -136,7 +151,7 @@ func resolveFirewallDomain(domain string) ([]string, error) {
 		}
 		address, err := netip.ParseAddr(fields[0])
 		if err != nil || !address.Is4() {
-			return nil, fmt.Errorf("Invalid IP from name resolution for %s: %s", domain, fields[0])
+			return nil, fmt.Errorf("Invalid IP from name resolution for %s: %q", domain, fields[0])
 		}
 		if !seen[fields[0]] {
 			addresses = append(addresses, fields[0])
@@ -248,14 +263,12 @@ func configureFirewall(domains, ranges []string, addresses map[string][]string) 
 	}
 	for _, domain := range domains {
 		for _, address := range addresses[domain] {
-			firewallLog("0;35", "ℹ", "Adding %s for %s", address, domain)
 			if err := firewallCommand("ipset", "add", "allowed-domains", address, "-exist"); err != nil {
 				return err
 			}
 		}
 	}
 	for _, value := range ranges {
-		firewallLog("0;35", "ℹ", "Adding %s for allow-ip", value)
 		entries := []string{value}
 		if strings.HasSuffix(value, "/0") {
 			// hash:net は /0 を格納できないため、IPv4 全体を 2 つの /1 に分ける。
@@ -287,34 +300,57 @@ func runFirewall(mode string) error {
 	if err != nil {
 		return err
 	}
-	firewallLog("0;35", "ℹ", "Firewall mode: %s", mode)
-	firewallLog("0;35", "ℹ", "Allowed domains: %s", strings.Join(domains, " "))
-	firewallLog("0;35", "ℹ", "Allowed IP ranges: %s", strings.Join(ranges, " "))
+	firewallItem("許可ドメイン: %s", strings.Join(domains, ", "))
+	if len(ranges) == 0 {
+		firewallItem("許可IP: なし")
+	} else {
+		firewallItem("許可IP: %s", strings.Join(ranges, ", "))
+	}
 	const blockedDomain = "example.com"
+	allowed := make(map[string]bool)
+	for _, domain := range domains {
+		allowed[domain] = true
+	}
+	candidates := append(append([]string{}, domains...), blockedDomain)
+	width := 0
+	for _, domain := range candidates {
+		width = max(width, len(domain))
+	}
 	addresses := make(map[string][]string)
 	var resolvedDomains []string
+	firewallItem("名前解決")
 	// 拒否確認用の名前も先に解決し、DNS の失敗を通信制限の成功と誤判定しない。
-	for _, domain := range append(append([]string{}, domains...), blockedDomain) {
+	for _, domain := range candidates {
 		if _, exists := addresses[domain]; exists {
 			continue
 		}
-		firewallLog("0;34;1", "▶", "Resolving %s...", domain)
 		ips, err := resolveFirewallDomain(domain)
 		if err != nil {
 			return err
 		}
 		addresses[domain] = ips
 		resolvedDomains = append(resolvedDomains, domain)
+		note := ""
+		if !allowed[domain] {
+			note = "（遮断の確認用）"
+		}
+		firewallSubItem("%-*s  %s%s", width, domain, strings.Join(ips, ", "), note)
 	}
 	if err := saveFirewallHosts(resolvedDomains, addresses); err != nil {
 		return err
 	}
-	firewallLog("0;32", "✓", "Required names saved to /etc/hosts")
+	firewallItem("/etc/hosts に保存しました")
 	if err := configureFirewall(domains, ranges, addresses); err != nil {
 		return err
 	}
-	firewallLog("0;32", "✓", "Firewall configuration complete")
-	firewallLog("0;34;1", "▶", "Verifying firewall rules...")
+	allowedAddresses := make(map[string]bool)
+	for _, domain := range domains {
+		for _, address := range addresses[domain] {
+			allowedAddresses[address] = true
+		}
+	}
+	firewallItem("通信ルールを設定しました（許可するIP %d 件、IP範囲 %d 件）", len(allowedAddresses), len(ranges))
+	firewallItem("通信の確認")
 	blockedIP := ""
 	for _, address := range addresses[blockedDomain] {
 		if exec.Command("ipset", "test", "allowed-domains", address).Run() != nil {
@@ -323,17 +359,18 @@ func runFirewall(mode string) error {
 		}
 	}
 	if blockedIP == "" {
-		firewallLog("1;33", "⚠", "Skipping blocked-domain verification: all IPs for %s are allowed", blockedDomain)
+		firewallSubItem("\033[1;33m⚠\033[0m %s のIPがすべて許可されているため、遮断の確認を省略しました", blockedDomain)
 	} else if exec.Command("curl", "--noproxy", "*", "--connect-timeout", "5", "--resolve", blockedDomain+":443:"+blockedIP, "https://"+blockedDomain).Run() == nil {
 		return fmt.Errorf("Firewall verification failed - was able to reach https://%s", blockedDomain)
 	} else {
-		firewallLog("0;32", "✓", "Firewall verification passed - unable to reach https://%s as expected", blockedDomain)
+		firewallCheck("https://%s には接続できません（想定どおり）", blockedDomain)
 	}
 	verifyDomain := domains[0]
 	if err := exec.Command("curl", "--noproxy", "*", "--connect-timeout", "5", "https://"+verifyDomain).Run(); err != nil {
 		return fmt.Errorf("Firewall verification failed - unable to reach https://%s: %w", verifyDomain, err)
 	}
-	firewallLog("0;32", "✓", "Firewall verification passed - able to reach https://%s as expected", verifyDomain)
+	firewallCheck("https://%s に接続できます", verifyDomain)
+	firewallLast("完了")
 	return nil
 }
 
@@ -536,6 +573,7 @@ func main() {
 			fail("Usage: entrypoint --init-firewall <claude|codex>", 1)
 		}
 		if err := runFirewall(args[1]); err != nil {
+			firewallLast("\033[0;31m中断しました\033[0m")
 			fail(err.Error(), 1)
 		}
 	case len(args) > 0 && args[0] == "--launch-profile":

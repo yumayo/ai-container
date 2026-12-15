@@ -952,7 +952,7 @@ print(directory)
                 # 設定の解析を経ずに、各ログ関数の置き換えを直接確かめる。
                 for function in ("__aicontainer_log_info", "__aicontainer_log_detail", "__aicontainer_runtime_log info"):
                     direct = subprocess.run(
-                        ["bash", "-c", 'source "$1"; $2 "$3"', "test", str(LAUNCHER), function,
+                        ["bash", "-c", 'source "$1"; $2 "$3"; __aicontainer_log_flush_details', "test", str(LAUNCHER), function,
                          b"a\xc2\x9b2J\xc2\x9d\xff \xe6\x97\xa5"],
                         env=dict(self.env, LC_ALL=locale), capture_output=True)
                     self.assertNotIn(b"\xc2\x9b", direct.stderr)

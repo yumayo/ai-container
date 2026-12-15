@@ -32,6 +32,7 @@ __aicontainer_format_elapsed() {
 # 設定値はエスケープ解釈せず、制御文字を置き換えて端末の表示を書き換えさせない。
 __aicontainer_log() {
   local color="$1" symbol="$2" message="$3"
+  __aicontainer_log_flush_details
   # ロケールに依存せずバイト単位で、C0/DEL と UTF-8 の C1（U+0080〜U+009F）を置き換える。
   # バイトは実行時に作り、dump に埋め込む関数定義をASCIIのまま保つ。
   local LC_ALL=C c1_lead c1_first c1_last
@@ -63,7 +64,18 @@ __aicontainer_log_error() {
   __aicontainer_log "$__AICONTAINER_RED" '✗' "$1"
 }
 
-# 直前のステップに属する項目を、時刻の幅だけ字下げして表示する。
+# 直前のステップに属する項目を、時刻の幅だけ字下げした枠線で表示する。
+# 最後の項目だけを └─ で閉じるため、1行ずつ遅らせて出力する。
+__AICONTAINER_PENDING_DETAIL=""
+__AICONTAINER_HAS_PENDING_DETAIL=false
+
+__aicontainer_log_print_detail() {
+  [ "$__AICONTAINER_HAS_PENDING_DETAIL" = true ] || return 0
+  printf '           %b%s%b %s\n' "$__AICONTAINER_CYAN" "$1" "$__AICONTAINER_NC" "$__AICONTAINER_PENDING_DETAIL" >&2
+  __AICONTAINER_PENDING_DETAIL=""
+  __AICONTAINER_HAS_PENDING_DETAIL=false
+}
+
 __aicontainer_log_detail() {
   local message="$1"
   # ロケールに依存せずバイト単位で、C0/DEL と UTF-8 の C1（U+0080〜U+009F）を置き換える。
@@ -74,7 +86,14 @@ __aicontainer_log_detail() {
   printf -v c1_last '\237'
   message="${message//[[:cntrl:]]/?}"
   message="${message//"$c1_lead"[$c1_first-$c1_last]/?}"
-  printf '           %b%s%b\n' "$__AICONTAINER_CYAN" "$message" "$__AICONTAINER_NC" >&2
+  __aicontainer_log_print_detail '├─'
+  __AICONTAINER_PENDING_DETAIL="$message"
+  __AICONTAINER_HAS_PENDING_DETAIL=true
+}
+
+# 保留中の最後の項目を └─ で出力し、項目の一覧を閉じる。
+__aicontainer_log_flush_details() {
+  __aicontainer_log_print_detail '└─'
 }
 
 # 起動スクリプト（dump を含む）の実行中に使うログ。dump にも関数ごと埋め込むため、
@@ -521,12 +540,15 @@ __aicontainer_log_launch_summary() {
   __aicontainer_log_detail "追加ネットワーク: ${AICONTAINER_APPEND_NETWORKS[*]:-なし}"
   __aicontainer_log_detail "docker-proxy: $proxy_label"
   [ -n "$launch_profile" ] && __aicontainer_log_detail "起動プロファイル: あり（内容は非表示）"
-  return 0
+  __aicontainer_log_flush_details
 }
 
 aicontainer() {
   # 公開起動 API の設定ファイルは内容を展開せず、読み取り専用で AI へ渡す。
   local launch_profile="${AICONTAINER_LAUNCH_PROFILE:-}"
+  # 前回の起動が途中で終わった場合の保留項目を持ち越さない。
+  __AICONTAINER_PENDING_DETAIL=""
+  __AICONTAINER_HAS_PENDING_DETAIL=false
   local launch_profile_runner="${AICONTAINER_LAUNCH_PROFILE_RUNNER:-}"
   if [ -n "$launch_profile" ]; then
     if [[ "${1:-}" != claude && "${1:-}" != codex ]] || [ ! -f "$launch_profile" ] || { [ -n "$launch_profile_runner" ] && [ ! -f "$launch_profile_runner" ]; }; then
@@ -695,6 +717,7 @@ aicontainer() {
       network_version_check="$(declare -f __aicontainer_check_network_support)
     __aicontainer_check_network_support || exit 1"
     else
+      __aicontainer_log_flush_details
       __aicontainer_check_network_support || return 1
     fi
   fi
