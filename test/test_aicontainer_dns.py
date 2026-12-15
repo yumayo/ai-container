@@ -1256,13 +1256,95 @@ print(directory)
                                 mount = f"type=bind,source={source}/{name},target={destination}/{name},readonly"
                                 self.assertEqual(args.count(mount), 1, args)
 
-    def test_missing_config_files_are_not_created_or_mounted(self):
+    def test_missing_hook_and_mount_configs_are_created_empty_and_readonly(self):
         for dump in (False, True):
+            workspace = self.root / f'workspace {dump} "q" $(touch injected)'
+            workspace.mkdir()
             with self.subTest(dump=dump):
-                args = self.run_workspace_launcher(self.root, "codex", dump)
-                for name in (".aicontainer", ".aimount", ".aiignore"):
-                    self.assertFalse((self.root / name).exists())
-                    self.assertFalse(any(f"target={self.root}/{name}" in arg for arg in args))
+                if dump:
+                    # dump の出力時には作らず、スクリプトの実行時に作る。
+                    result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer dump codex',
+                                             "test", str(LAUNCHER)], cwd=workspace, env=self.env,
+                                            text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse((workspace / ".aicontainer").exists())
+                    self.assertFalse((workspace / ".aimount").exists())
+                args = self.run_workspace_launcher(workspace, "codex", dump)
+                for name in (".aicontainer", ".aimount"):
+                    path = workspace / name
+                    self.assertTrue(path.is_file() and not path.is_symlink())
+                    self.assertTrue(all(line.startswith("#") for line in path.read_text().splitlines()))
+                    mounts = [arg for arg in args if f"target={workspace}/{name}" in arg]
+                    self.assertEqual(mounts, [f"type=bind,source={path},target={path},readonly"])
+                # .aiignore は AI が作っても非表示が増えるだけのため作らない。
+                self.assertFalse((workspace / ".aiignore").exists())
+                self.assertFalse(any(f"target={workspace}/.aiignore" in arg for arg in args))
+                # 作成した設定ファイルは次回の起動でそのまま読め、既定値で起動する。
+                args = self.run_workspace_launcher(workspace, "codex", False)
+                self.assertEqual(sum(f"target={workspace}/.aimount" in arg for arg in args), 1)
+
+    def test_missing_configs_are_created_only_in_writable_additional_directories(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        for mode in (":ro", ":rw", ""):
+            additional = self.root / f"additional{mode.replace(':', '-')}"
+            additional.mkdir()
+            (workspace / ".aimount").write_text(f"{additional}:/workspace/additional{mode}\n")
+            with self.subTest(mode=mode):
+                args = self.run_workspace_launcher(workspace, "codex", False)
+                for name in (".aicontainer", ".aimount"):
+                    mounts = [arg for arg in args if f"target=/workspace/additional/{name}" in arg]
+                    if mode == ":ro":
+                        self.assertFalse((additional / name).exists())
+                        self.assertEqual(mounts, [])
+                    else:
+                        self.assertTrue((additional / name).is_file())
+                        self.assertEqual(mounts, [
+                            f"type=bind,source={additional}/{name},target=/workspace/additional/{name},readonly"])
+
+    def test_non_regular_hook_and_mount_configs_abort_before_docker(self):
+        for name in (".aimount", ".aicontainer"):
+            for kind in ("directory", "dangling symlink"):
+                workspace = self.root / f"workspace {name} {kind}"
+                workspace.mkdir()
+                if kind == "directory":
+                    (workspace / name).mkdir()
+                else:
+                    (workspace / name).symlink_to(self.root / "missing")
+                with self.subTest(name=name, kind=kind):
+                    result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer codex',
+                                             "test", str(LAUNCHER)], cwd=workspace, env=self.env,
+                                            text=True, capture_output=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(self.calls.exists())
+                    self.assertFalse((self.root / "missing").exists())
+
+    def test_config_created_by_ai_after_dump_is_not_overwritten_or_followed(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer dump codex',
+                                 "test", str(LAUNCHER)], cwd=workspace, env=self.env,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        script = result.stdout[result.stdout.index("(\n"):]
+        target = self.root / "outside"
+        for swap in ("symlink", "parent"):
+            with self.subTest(swap=swap):
+                for name in (".aicontainer", ".aimount"):
+                    if (workspace / name).is_symlink() or (workspace / name).exists():
+                        (workspace / name).unlink()
+                if swap == "symlink":
+                    (workspace / ".aimount").symlink_to(target)
+                else:
+                    workspace.rename(self.root / "moved")
+                    (self.root / "elsewhere").mkdir()
+                    workspace.symlink_to(self.root / "elsewhere")
+                execution = subprocess.run(["bash"], input=script, cwd=self.root, env=self.env,
+                                           text=True, capture_output=True, timeout=10)
+                self.assertNotEqual(execution.returncode, 0)
+                self.assertFalse(target.exists())
+                self.assertFalse((self.root / "elsewhere" / ".aicontainer").exists())
+                self.assertFalse(self.calls.exists())
 
     def test_hidden_config_files_are_not_exposed_by_readonly_mounts(self):
         workspace = self.root / "workspace"
@@ -1507,15 +1589,119 @@ print(directory)
                 self.assertFalse(self.calls.exists())
                 self.assertFalse((workspace / "injected").exists())
 
-    def test_symlinked_config_files_are_not_mounted(self):
+    def test_symlinked_hook_and_mount_configs_abort_in_writable_directories(self):
+        (self.root / "empty").write_text("")
+        for name in (".aimount", ".aicontainer"):
+            workspace = self.root / f"workspace{name}"
+            workspace.mkdir()
+            (workspace / name).symlink_to(self.root / "empty")
+            with self.subTest(name=name):
+                result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer codex',
+                                         "test", str(LAUNCHER)], cwd=workspace, env=self.env,
+                                        text=True, capture_output=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("シンボリックリンク", result.stderr)
+                self.assertFalse(self.calls.exists())
+
+    def test_symlinked_configs_in_readonly_directories_are_not_mounted(self):
         workspace = self.root / "workspace"
         workspace.mkdir()
-        secret = self.root / "id_rsa"
-        secret.write_text("secret")
-        (workspace / ".aimount").symlink_to(self.root / "empty")
+        additional = self.root / "additional"
+        additional.mkdir()
         (self.root / "empty").write_text("")
+        (additional / ".aicontainer").symlink_to(self.root / "empty")
+        (workspace / ".aimount").write_text(f"{additional}:/workspace/additional:ro\n")
         args = self.run_workspace_launcher(workspace, "codex", False)
-        self.assertFalse(any(f"target={workspace}/.aimount" in arg for arg in args))
+        self.assertFalse(any("target=/workspace/additional/.aicontainer" in arg for arg in args))
+
+    def test_configs_reachable_through_other_writable_mounts_are_readonly_there_too(self):
+        workspace = self.root / 'proj "q" $(touch injected)'
+        sub = workspace / "sub"
+        sub.mkdir(parents=True)
+        (sub / ".aiignore").write_text("")
+        nested = sub / "deep"
+        nested.mkdir()
+        (nested / ".aiignore").write_text("")
+        (workspace / ".aimount").write_text(f"{sub}:/sub\n{workspace}:/alias\n")
+        for dump in (False, True):
+            with self.subTest(dump=dump):
+                args = self.run_workspace_launcher(workspace, "codex", dump)
+                expected = {
+                    # 同じディレクトリを別の場所にも rw で渡すと、そちらにも読み取り専用で重ねる。
+                    f"{workspace}/.aicontainer": ("/alias/.aicontainer",),
+                    f"{workspace}/.aimount": ("/alias/.aimount",),
+                    # ワークスペース内の追加マウントの設定ファイルは、他のマウント先からも見える。
+                    f"{sub}/.aicontainer": (f"{workspace}/sub/.aicontainer", "/alias/sub/.aicontainer"),
+                    f"{sub}/.aiignore": (f"{workspace}/sub/.aiignore", "/alias/sub/.aiignore"),
+                    f"{nested}/.aiignore": (f"{workspace}/sub/deep/.aiignore", "/sub/deep/.aiignore",
+                                            "/alias/sub/deep/.aiignore"),
+                }
+                for source, aliases in expected.items():
+                    for alias in aliases:
+                        mounts = [arg for arg in args if f",target={alias}," in arg
+                                  or arg.endswith(f",target={alias}")]
+                        self.assertEqual(mounts, [f"type=bind,source={source},target={alias},readonly"])
+
+    def test_writable_parent_of_workspace_aborts_unless_readonly_or_overlapped(self):
+        grandparent = self.root / 'gp "q" $(touch injected)'
+        workspace = grandparent / "parent" / "proj"
+        workspace.mkdir(parents=True)
+        cases = {
+            "rw": (f"{grandparent}:/ws\n", False),
+            "rw-symlink": (f"{self.root}/link:/ws\n", False),
+            "ro": (f"{grandparent}:/ws:ro\n", True),
+            # マウント先の直下の1階層目がマウントで覆われていれば、移動できない。
+            "overlapped-first": (f"{grandparent}:/ws\n{grandparent}/parent:/ws/parent:ro\n", True),
+            "hidden-first": (f"{grandparent}:/ws\n", True),
+            # 中にマウントや非表示を含むディレクトリは移動できるため、深い階層では防げない。
+            "overlapped-deep": (f"{grandparent}:/ws\n{workspace}:/ws/parent/proj\n", False),
+            "hidden-deep": (f"{grandparent}:/ws\n", False),
+            # ホストと同じパスに渡すと、1階層目がワークスペース自体のマウント先と重なる。
+            "same-path-parent": (f"{workspace.parent}:{workspace.parent}\n", True),
+            "same-path-grandparent": (f"{grandparent}:{grandparent}\n", False),
+        }
+        (self.root / "link").symlink_to(grandparent)
+        for name, (lines, ok) in cases.items():
+            with self.subTest(case=name):
+                hidden = {"hidden-first": "parent\n", "hidden-deep": "parent/proj\n"}
+                (grandparent / ".aiignore").write_text(hidden.get(name, ""))
+                (workspace / ".aimount").write_text(lines)
+                if self.calls.exists():
+                    self.calls.unlink()
+                if ok:
+                    self.run_workspace_launcher(workspace, "codex", False)
+                    continue
+                result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer codex',
+                                         "test", str(LAUNCHER)], cwd=workspace, env=self.env,
+                                        text=True, capture_output=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(":ro を付けてください", result.stderr)
+                self.assertFalse(self.calls.exists())
+                self.assertFalse((workspace / "injected").exists())
+
+    def test_aliases_hidden_or_overlapped_by_other_mounts_are_not_covered(self):
+        workspace = self.root / "proj"
+        sub = workspace / "sub"
+        sub.mkdir(parents=True)
+        other = self.root / "other"
+        other.mkdir()
+        (workspace / ".aiignore").write_text("sub/.aimount\n")
+        (sub / ".aimount").write_text("")
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                lines = f"{workspace}:/alias\n{sub}:/sub\n" + (f"{other}:/alias/sub:ro\n" if overlap else "")
+                (workspace / ".aimount").write_text(lines)
+                args = self.run_workspace_launcher(workspace, "codex", False)
+                # 非表示にしたパスは /dev/null のまま、設定ファイルで再公開しない。
+                self.assertEqual([arg for arg in args if f"target={workspace}/sub/.aimount" in arg],
+                                 [f"type=bind,source=/dev/null,target={workspace}/sub/.aimount,readonly"])
+                covered = [arg for arg in args if "target=/alias/sub/.aicontainer" in arg]
+                if overlap:
+                    # 別のマウントが重なる場所には、このディレクトリの設定ファイルを置かない。
+                    self.assertEqual(covered, [])
+                else:
+                    self.assertEqual(covered, [
+                        f"type=bind,source={sub}/.aicontainer,target=/alias/sub/.aicontainer,readonly"])
 
     def test_parent_relative_entries_are_cleaned_like_docker(self):
         workspace = self.root / "workspace"

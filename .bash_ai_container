@@ -338,21 +338,40 @@ __aicontainer_process_aiignore_in_dir() {
 }
 
 # マウントするディレクトリ直下の設定ファイルを読み取り専用にする。
+# .aicontainer と .aimount は、次回の起動時にホストでフックの実行やマウントに使われる。
+# 書き込めるディレクトリに無い場合は空の設定ファイルを作って読み取り専用で渡し、AI が作れないようにする。
 __aicontainer_prepare_config_mounts() {
   local src_dir="$1"
   local mount_dst="${2%/}"
-  local name
+  local mode="${3:-rw}"
+  local name create_missing=false
 
-  for name in .aicontainer .aimount .aiignore; do
-    __aicontainer_add_config_mount "$src_dir/$name" "$mount_dst/$name"
+  [ "$mode" = ro ] || create_missing=true
+  for name in .aicontainer .aimount; do
+    __aicontainer_add_config_mount "$src_dir/$name" "$mount_dst/$name" "$create_missing" || return 1
   done
+  __aicontainer_add_config_mount "$src_dir/.aiignore" "$mount_dst/.aiignore"
 }
 
 # 設定ファイル1つを読み取り専用でマウントする。
+# create_missing=true のときは、存在しない設定ファイルを起動直前に作成してからマウントする。
 __aicontainer_add_config_mount() {
-  local source="$1" target="$2" ignored_path
-  [ -f "$source" ] || return 0
+  local source="$1" target="$2" create_missing="${3:-false}" ignored_path missing=false
+  if [ ! -f "$source" ]; then
+    [ "$create_missing" = true ] || return 0
+    # ディレクトリや壊れたシンボリックリンクは、AI が削除してファイルに置き換えられる。
+    if [ -e "$source" ] || [ -L "$source" ]; then
+      __aicontainer_log_error "設定ファイルの場所に通常のファイル以外があるため、起動を中止します。削除するか通常のファイルにしてください: $source"
+      return 1
+    fi
+    missing=true
+  fi
   # シンボリックリンクをマウントすると、リンク先のホストのファイルがコンテナへ渡る。
+  # 書き込めるディレクトリでは、AI がリンクを削除して通常のファイルに置き換えられる。
+  if [ -L "$source" ] && [ "$create_missing" = true ]; then
+    __aicontainer_log_error "シンボリックリンクの設定ファイルは AI が置き換えられるため、起動を中止します。通常のファイルにしてください: $source"
+    return 1
+  fi
   if [ -L "$source" ]; then
     __aicontainer_log_warning "シンボリックリンクの設定ファイルは読み取り専用にしません: $source"
     return 0
@@ -371,12 +390,35 @@ __aicontainer_add_config_mount() {
   # 途中のディレクトリもシンボリックリンクを解決した実パスでマウントする。
   # 起動直前にも同じ実パスのままか確かめ、AI がスキャン後に差し替えたものを渡さない。
   local real_source quoted_source
-  if ! real_source="$(realpath -e -- "$source")" || [ ! -f "$real_source" ]; then
+  if [ "$missing" = true ]; then
+    # 作成先のディレクトリは実パスで確かめ、AI がスキャン後に差し替えた場所には作らない。
+    local real_dir quoted_dir
+    if ! real_dir="$(realpath -e -- "${source%/*}")" || [ ! -d "$real_dir" ]; then
+      __aicontainer_log_error "設定ファイルの作成先を確認できないため、起動を中止します: $source"
+      return 1
+    fi
+    real_source="${real_dir%/}/${source##*/}"
+    printf -v quoted_dir '%q' "$real_dir"
+    printf -v quoted_source '%q' "$real_source"
+    __aicontainer_log_info "AI が作成できないよう、起動時に空の設定ファイルを作成します: $real_source"
+    # noclobber は既存の通常のファイルを上書きせず、存在しない場所には O_EXCL で作る。
+    # 作成後のファイルは下の実パスと種類の確認で検証する。
+    AI_CONFIG_MOUNT_CHECKS+="
+    if [ ! -e $quoted_source ] && [ ! -L $quoted_source ]; then
+      if [ \"\$(realpath -e -- $quoted_dir 2>/dev/null)\" != $quoted_dir ] ||
+        ! (set -C; printf '%s\\n' '# AIコンテナが作成した空の設定ファイルです。AIによる作成を防ぐため、削除しないでください。' > $quoted_source) 2>/dev/null; then
+        __aicontainer_runtime_log error \"空の設定ファイルを作成できないため、起動を中止します。手動で作成するか、.aimount の追加マウントには :ro を付けてください: \"$quoted_source
+        exit 1
+      fi
+    fi"
+  elif ! real_source="$(realpath -e -- "$source")" || [ ! -f "$real_source" ]; then
     __aicontainer_log_warning "設定ファイルの実パスを確認できないため、読み取り専用にしません: $source"
     return 0
+  else
+    printf -v quoted_source '%q' "$real_source"
   fi
-  printf -v quoted_source '%q' "$real_source"
   AI_CONFIG_MOUNT_TARGETS[$target]=1
+  AI_CONFIG_MOUNT_SOURCES[$target]="$real_source"
   AI_CONFIG_MOUNT_CHECKS+="
     if [ \"\$(realpath -e -- $quoted_source 2>/dev/null)\" != $quoted_source ] || [ ! -f $quoted_source ]; then
       __aicontainer_runtime_log error \"設定ファイルがスキャン後に変わったため、起動を中止します: \"$quoted_source
@@ -384,6 +426,65 @@ __aicontainer_add_config_mount() {
     fi"
   AI_CONFIG_MOUNTS="$AI_CONFIG_MOUNTS \\
     --mount $(__aicontainer_quote_mount type=bind "source=$real_source" "target=$target" readonly)"
+}
+
+# 設定ファイルが別の書き込めるマウントからも見える場合、その場所も読み取り専用にする。
+# 読み取り専用はマウント先ごとの属性のため、例えば親ディレクトリを rw で追加すると、
+# そちらのパスから設定ファイルを書き換えられてしまう。
+__aicontainer_cover_config_aliases() {
+  local target real_source dst dir_real alias parent workspace_real workspace_dst REPLY
+  local -A dir_reals=()
+  if ! workspace_real="$(realpath -e -- "$(pwd)")"; then
+    __aicontainer_log_error "ワークスペースの実パスを確認できないため、起動を中止します: $(pwd)"
+    return 1
+  fi
+  __aicontainer_clean_absolute_path "$(pwd)"
+  workspace_dst="$REPLY"
+  for dst in "${!AI_CONFIG_DIRS[@]}"; do
+    [ "${AI_CONFIG_DIR_MODES[$dst]}" = ro ] && continue
+    if ! dir_real="$(realpath -e -- "${AI_CONFIG_DIRS[$dst]}")"; then
+      __aicontainer_log_error "追加マウントの実パスを確認できないため、起動を中止します: ${AI_CONFIG_DIRS[$dst]}"
+      return 1
+    fi
+    dir_reals[$dst]="$dir_real"
+    # ワークスペースの親を読み書き可能で渡すと、AI は途中のディレクトリを移動して作り直し、
+    # 読み取り専用の設定ファイルごと差し替えられる。rename(2) が拒否するのは、移動する
+    # ディレクトリ自体がマウントポイントのときだけで、中にマウントを含むディレクトリは移動できる。
+    # そのため、マウント先の直下の1階層目がマウントか非表示の場合だけ安全とみなす。
+    # それより下は別のマウントの範囲になり、そのマウントも書き込めるなら個別に確かめる。
+    [[ "$workspace_real" == "${dir_real%/}/"* ]] || continue
+    parent="${workspace_real#"${dir_real%/}/"}"
+    __aicontainer_clean_absolute_path "${dst%/}/${parent%%/*}"
+    parent="$REPLY"
+    [ -z "${AI_MOUNT_PATHS[$parent]}" ] || continue
+    [ -z "${AI_IGNORE_PATHS[$parent]}" ] || continue
+    # ワークスペース自体も $(pwd) にマウントするため、同じパスなら移動できない。
+    [ "$parent" != "$workspace_dst" ] || continue
+    __aicontainer_log_error "ワークスペースを含むディレクトリを読み書き可能で追加すると、AI が次回の起動で使う設定ファイルを差し替えられるため、起動を中止します。.aimount のこの行に :ro を付けてください: ${AI_CONFIG_DIRS[$dst]}:$dst"
+    return 1
+  done
+  for target in "${!AI_CONFIG_MOUNT_SOURCES[@]}"; do
+    real_source="${AI_CONFIG_MOUNT_SOURCES[$target]}"
+    for dst in "${!dir_reals[@]}"; do
+      dir_real="${dir_reals[$dst]%/}"
+      [[ "$real_source" == "$dir_real/"* ]] || continue
+      __aicontainer_clean_absolute_path "${dst%/}/${real_source#"$dir_real/"}"
+      alias="$REPLY"
+      [ -z "${AI_CONFIG_MOUNT_TARGETS[$alias]}" ] || continue
+      [ -z "${AI_MOUNT_PATHS[$alias]}" ] || continue
+      [ -z "${AI_IGNORE_PATHS[$alias]}" ] || continue
+      # 途中に別のマウントや非表示があれば、そのパスからはこのファイルは見えない。
+      parent="${alias%/*}"
+      while [ "${#parent}" -gt "${#dst}" ]; do
+        [ -z "${AI_MOUNT_PATHS[$parent]}" ] || continue 2
+        [ -z "${AI_IGNORE_PATHS[$parent]}" ] || continue 2
+        parent="${parent%/*}"
+      done
+      AI_CONFIG_MOUNT_TARGETS[$alias]=1
+      AI_CONFIG_MOUNTS="$AI_CONFIG_MOUNTS \\
+    --mount $(__aicontainer_quote_mount type=bind "source=$real_source" "target=$alias" readonly)"
+    done
+  done
 }
 
 # .aicontainer の hook を実行
@@ -683,6 +784,7 @@ __aicontainer_prepare_mount() {
   if [ -d "$src" ]; then
     __aicontainer_process_aiignore_in_dir "$src" "$dst" || return 1
     AI_CONFIG_DIRS[$dst]="$src"
+    AI_CONFIG_DIR_MODES[$dst]="$mode"
   fi
 
   __aicontainer_log_success "追加マウントを準備しました: $dst ($(__aicontainer_format_elapsed "$started_at"))"
@@ -895,6 +997,7 @@ aicontainer() {
   local -A AI_IGNORE_FILE_MOUNTS=() AI_IGNORE_FILE_MOUNT_BASES=()
   local -A AI_MOUNT_PATHS=()
   local -A AI_CONFIG_DIRS=(["$(pwd)"]="$(pwd)")
+  local -A AI_CONFIG_DIR_MODES=(["$(pwd)"]=rw)
 
   # ワークスペース配下の.aiignoreを再帰的に処理
   local workspace_scan_started_at
@@ -957,10 +1060,10 @@ aicontainer() {
   fi
 
   local AI_CONFIG_MOUNTS="" AI_CONFIG_MOUNT_CHECKS=""
-  local -A AI_CONFIG_MOUNT_TARGETS=()
+  local -A AI_CONFIG_MOUNT_TARGETS=() AI_CONFIG_MOUNT_SOURCES=()
   local config_dst
   for config_dst in "${!AI_CONFIG_DIRS[@]}"; do
-    __aicontainer_prepare_config_mounts "${AI_CONFIG_DIRS[$config_dst]}" "$config_dst"
+    __aicontainer_prepare_config_mounts "${AI_CONFIG_DIRS[$config_dst]}" "$config_dst" "${AI_CONFIG_DIR_MODES[$config_dst]}" || return 1
   done
   local config_parent config_base
   for config_dst in "${!AI_IGNORE_FILE_MOUNTS[@]}"; do
@@ -973,6 +1076,7 @@ aicontainer() {
     done
     __aicontainer_add_config_mount "${AI_IGNORE_FILE_MOUNTS[$config_dst]}" "$config_dst"
   done
+  __aicontainer_cover_config_aliases || return 1
 
   # 引数チェック
   local cmd="claude --dangerously-skip-permissions --disallowedTools WebSearch,WebFetch"
