@@ -7,3 +7,6 @@
 /.bash_ai_container text eol=lf
 /docker/docker-proxy-server/Dockerfile text eol=lf
 /docker/docker-proxy-server/*.sh text eol=lf
+/launcher/*.go text eol=lf
+/launcher/go.mod text eol=lf
+/launcher/Dockerfile text eol=lf

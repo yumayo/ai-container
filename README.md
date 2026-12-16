@@ -11,6 +11,8 @@ bash install.sh
 source .bash_ai_container
 ```
 
+`bash install.sh` は、ホストで実行する `aicontainer` コマンド（Go製）をDocker内でビルドし、`${XDG_DATA_HOME:-~/.local/share}/aicontainer/bin/aicontainer` に配置します。ホストへのGoのインストールは不要です。ビルドには `docker build --output` を使うため、BuildKit（Docker 23.0以降の既定）が必要です。`.bash_ai_container` は、この実行ファイルを呼び出す `aicontainer` 関数を定義するだけです。
+
 常用する場合は `~/.bashrc` に追加:
 
 ```sh
@@ -18,7 +20,17 @@ cp .bash_ai_container ~/.bash_ai_container
 echo 'if [ -f ~/.bash_ai_container ]; then . ~/.bash_ai_container; fi' >> ~/.bashrc
 ```
 
-PoppyのWSLターミナルでは、Poppyが用意した`AICONTAINER_EVENT_SOCKET`を`aicontainer`が自動検出し、ソケットだけをコンテナへ渡します。対応するPoppy hookを導入すれば、`.aicontainer`への通知用URL・セッションID・IP許可の設定は不要です。通常のWSL内Dockerで動作します。ホスト側の`.bash_ai_container`を更新して読み込み直してください。この機能だけならイメージの再ビルドは不要です。
+起動処理（`.aicontainer`・`.aimount`・`.aiignore`・`.env` の読み込み、Dockerネットワーク・プロキシの準備、AIコンテナの起動）は [`launcher/`](launcher/) のGoで実装しています。起動処理を変更・更新した場合は、リポジトリのルートで次を実行してください。イメージの再ビルドは不要です。
+
+```sh
+bash install.sh launcher
+```
+
+開発中のバイナリを試す場合は、`AICONTAINER_BIN` に実行ファイルのパスを指定すると、`aicontainer` 関数がそちらを呼び出します。
+
+`.env` の値は、`aicontainer` の実行ファイルと、そこから起動するフック・`docker` コマンドにだけ渡します。呼び出し元のシェルには export しません。`before-start-up` のフックは `bash -c` で実行するため、呼び出し元のシェルで定義した関数やエイリアスは使えません。
+
+PoppyのWSLターミナルでは、Poppyが用意した`AICONTAINER_EVENT_SOCKET`を`aicontainer`が自動検出し、ソケットだけをコンテナへ渡します。対応するPoppy hookを導入すれば、`.aicontainer`への通知用URL・セッションID・IP許可の設定は不要です。通常のWSL内Dockerで動作します。`bash install.sh launcher` でホスト側の起動処理を更新してください。この機能だけならイメージの再ビルドは不要です。
 
 再ビルドする場合:
 
@@ -53,7 +65,7 @@ aicontainer bash         # .aicontainer の tool を維持して bash を起動
 
 Dockerのコンテナ名は `yumayo-ai-{CURRENT_DIR_KEBAB_CASE}-{RANDOM}` です。起動元のディレクトリ名をケバブケースに変換し、末尾に小文字英数字10文字のランダム値を付けます。環境変数 `COMPOSE_PROJECT_NAME` が定義されている場合は、ディレクトリ名の代わりにその値を同じ規則で変換して使います。例えば `MyProject` や `my_project` なら `yumayo-ai-my-project-a1b2c3d4e5` のようになります。空白・記号はハイフンにまとめ、先頭・末尾のハイフンは除去します。英数字が残らない場合はディレクトリ名の部分に `workspace` を使います。起動ごとにランダム値が変わるので、同じディレクトリから複数のコンテナを同時に起動できます。`aicontainer dump` で出力したスクリプトも、実行するたびに新しいランダム値を生成します。
 
-反映には、ホスト側の `.bash_ai_container` を更新して読み込み直してください（コピーして利用している場合はコピー先も更新）。この変更だけならイメージの再ビルドは不要です。
+反映には、`bash install.sh launcher` でホスト側の起動処理を更新してください。この変更だけならイメージの再ビルドは不要です。
 
 認証情報・チャット履歴はモードごとに `.claude.local` / `.codex.local` へ分離保存されます。
 
@@ -77,7 +89,7 @@ aicontainer codex
 
 Dockerfileでは既存のGoビルドステージで `CGO_ENABLED=0` と `-trimpath -ldflags="-s -w"` を使い、実行用イメージにバイナリを `/usr/local/lib/aicontainer/entrypoint` として配置します。
 
-統合版への更新時は、ホスト側の `.bash_ai_container` を更新して読み込み直し、`bash install.sh main` でAIイメージを再ビルドしてください。`AICONTAINER_LAUNCH_PROFILE_RUNNER` は通常省略できます。独自にビルドしたバイナリを使う場合は、この変数にビルド済みLinuxバイナリの絶対パスを指定すると、読み取り専用でマウントします。Goのソースファイルは指定できません。従来の起動補助スクリプトを指定している呼び出し元も更新してください。
+統合版への更新時は、`bash install.sh launcher` でホスト側の起動処理を更新し、`bash install.sh main` でAIイメージを再ビルドしてください。`AICONTAINER_LAUNCH_PROFILE_RUNNER` は通常省略できます。独自にビルドしたバイナリを使う場合は、この変数にビルド済みLinuxバイナリの絶対パスを指定すると、読み取り専用でマウントします。Goのソースファイルは指定できません。従来の起動補助スクリプトを指定している呼び出し元も更新してください。
 
 形式は上記 2 プロパティのみで、ファイルは 1 MiB 以下、引数・環境変数は各 1,000 個以下です。値は NUL を含まない文字列、環境変数名は英字または `_` で始まる英数字・`_` に限ります。プロファイルと起動補助のパスに含まれるカンマ・空白・引用符も保持します。秘密を含むファイルは呼び出し元で Git の対象外にし、AI の終了後に削除してください。プロファイルで通信許可は増えません。HTTP MCP の接続先は `.aicontainer` の `allow-ip` / `allow-dns` で起動前に許可します。
 
@@ -109,7 +121,7 @@ codex_mode=restricted
 
 モードは起動時に環境変数 `AICONTAINER_CODEX_MODE` で共通の起動ラッパーに渡すため、`aicontainer bash` 内からの直接起動や `codex exec` / `codex resume` にも適用されます。認証情報・履歴・ユーザー設定は両モードで共有します。比較する際は、同じモデル・同じ依頼で新しい会話を開始してください。
 
-初回の反映には、ホスト側で `.bash_ai_container` を更新して `source .bash_ai_container` で読み込み直し（コピーして利用している場合はコピー先も更新）、`bash install.sh main` を実行して AIコンテナを起動し直してください。その後のモード切り替えは `.aicontainer` を変更し、AIコンテナを起動し直すだけで反映されます。
+初回の反映には、`bash install.sh launcher` と `bash install.sh main` を実行して AIコンテナを起動し直してください。その後のモード切り替えは `.aicontainer` を変更し、AIコンテナを起動し直すだけで反映されます。
 
 共通ラッパーは、実行直前のコマンドを `aicontainer: exec:` として標準エラーに表示します。実行ファイル、`--enable` / `--disable`、Web 検索設定などの自動追加した引数を、シェル用に引用して記録します。共通指示の本文と、呼び出し元が渡した設定値・プロンプト・未知の引数は `<redacted>` に置き換え、環境変数の値は出力しません。実際に渡す引数と標準出力は変更しないため、`codex exec --json` などにも利用できます。Claude の起動も同じ形式で記録します。
 
@@ -171,7 +183,7 @@ AIコンテナは常に、外部通信用の専用bridgeネットワーク（`pu
 
 強制終了などで専用ネットワークが残った場合は、次回起動時に未使用か確認して削除します。対象は `yumayo-ai-` に小文字英数字10文字が続く名前で、bridge・コンテナ間通信無効の設定が一致するものです。新しく作成する専用ネットワークには `io.yumayo.aicontainer.network=public` ラベルも付けます。ラベルのない従来の専用ネットワークも回収しますが、別の用途を示す同キーのラベルがあるものは除外します。
 
-接続中のもの、停止中・作成済みを含むコンテナから参照されているもの、今回の `append-network` 指定先は削除しません。起動準備との競合を避けるため、作成から5分未満のものも保留し、それ以降の起動時に再確認します。状態や作成日時を確認できない場合は削除せず、削除に失敗した場合も警告を出して起動を続けます。この変更はホスト側の `.bash_ai_container` を更新し、`source .bash_ai_container` で読み込み直すと反映されます（`~/.bash_ai_container` にコピーしている場合はコピー先も更新）。イメージの再ビルドは不要です。
+接続中のもの、停止中・作成済みを含むコンテナから参照されているもの、今回の `append-network` 指定先は削除しません。起動準備との競合を避けるため、作成から5分未満のものも保留し、それ以降の起動時に再確認します。状態や作成日時を確認できない場合は削除せず、削除に失敗した場合も警告を出して起動を続けます。この変更は `bash install.sh launcher` でホスト側の起動処理を更新すると反映されます。イメージの再ビルドは不要です。
 
 `append-network` を指定した場合は、専用ネットワークに加えて、その名前のDockerネットワークにも参加します。存在しなければbridgeネットワークを作成し、追加ネットワークは終了後も残します。MCPサーバーなどとネットワークを共有する場合に使用してください。同じキーを複数行書くと複数のネットワークに参加でき、重複した名前と空の定義は無視します。追加ネットワークでも、通信先はAPI・認証先、`allow-dns` に指定した名前から解決したIP、`allow-ip` に指定した範囲に制限します。
 
@@ -206,7 +218,7 @@ allow-ip=172.20.0.0/16
 
 localhost、API・認証先、`allow-dns` の解決先、`allow-ip` の範囲以外のIPは許可しません。設定や接続先のIPを更新した場合はAIコンテナを再作成してください。
 
-既存環境で `allow-ip` を使うには、ホスト側で `bash install.sh main` を実行し、`source .bash_ai_container` で起動用関数を読み込み直してAIコンテナを再作成してください。`~/.bash_ai_container` にコピーしている場合は、そのファイルも更新してください。
+既存環境で `allow-ip` を使うには、ホスト側で `bash install.sh launcher` と `bash install.sh main` を実行し、AIコンテナを再作成してください。
 
 ### ローカルのMCPサーバーに接続する
 
@@ -341,6 +353,8 @@ node --test test/test_dp.cjs
 ```sh
 python3 -m unittest discover -s test -p 'test_*.py'
 ```
+
+ホスト側の起動処理（`launcher/`）の単体テストは `bash install.sh launcher` のビルド時にDocker内で実行します。`test/test_aicontainer_dns.py` は、模擬の `docker` コマンドで `.bash_ai_container` 経由の起動を検証します。Goが導入されていれば `launcher/` を一時ディレクトリへビルドして使い、未導入なら `AICONTAINER_BIN` に指定した実行ファイル、または `bash install.sh launcher` で配置した実行ファイルを使います。いずれもない場合はスキップします。
 
 ### セキュリティ
 

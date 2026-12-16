@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import shutil
 import socket
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,6 +14,38 @@ import unittest
 
 
 LAUNCHER = Path(__file__).resolve().parents[1] / ".bash_ai_container"
+# .bash_ai_container は Go でビルドした実行ファイル（launcher/）を呼び出す。
+# AICONTAINER_BIN の指定があればそれを、Go があればソースから一時ディレクトリにビルドしたものを、
+# どちらもなければ bash install.sh launcher で配置したものを使う。
+LAUNCHER_SOURCE = Path(__file__).resolve().parents[1] / "launcher"
+BINARY = None
+_BUILD_DIRECTORY = None
+
+
+def setUpModule():
+    global BINARY, _BUILD_DIRECTORY
+    if os.environ.get("AICONTAINER_BIN"):
+        BINARY = Path(os.environ["AICONTAINER_BIN"])
+    elif shutil.which("go"):
+        _BUILD_DIRECTORY = tempfile.TemporaryDirectory(prefix="aicontainer-launcher ")
+        BINARY = Path(_BUILD_DIRECTORY.name) / "aicontainer"
+        result = subprocess.run(["go", "build", "-trimpath", "-o", str(BINARY), "."], cwd=LAUNCHER_SOURCE,
+                                env=dict(os.environ, CGO_ENABLED="0", GOTOOLCHAIN="local", GOPROXY="off",
+                                         GOWORK="off", GOFLAGS="-mod=mod"),
+                                text=True, capture_output=True, timeout=300)
+        if result.returncode != 0:
+            raise AssertionError(result.stdout + result.stderr)
+    else:
+        BINARY = (Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+                  / "aicontainer" / "bin" / "aicontainer")
+    if not os.access(BINARY, os.X_OK):
+        raise unittest.SkipTest(f"aicontainer の実行ファイルがありません: {BINARY}"
+                                "（Go を導入するか、bash install.sh launcher を実行するか、AICONTAINER_BIN を指定してください）")
+
+
+def tearDownModule():
+    if _BUILD_DIRECTORY is not None:
+        _BUILD_DIRECTORY.cleanup()
 
 
 class DnsConfigTest(unittest.TestCase):
@@ -149,7 +182,7 @@ sys.exit(int(os.environ.get("DNS_CONFIG_TEST_EXIT", "0")))
 ''')
         mock.chmod(0o755)
         self.env = dict(os.environ, DNS_CONFIG_TEST_DIR=str(self.root),
-                        XDG_CACHE_HOME=str(self.root / "cache"),
+                        XDG_CACHE_HOME=str(self.root / "cache"), AICONTAINER_BIN=str(BINARY),
                         OPENAI_API_KEY="", PATH=str(self.root) + os.pathsep + os.environ["PATH"])
         self.env.pop("DOCKER_API_VERSION", None)
         self.env.pop("AICONTAINER_EVENT_SOCKET", None)
@@ -580,29 +613,19 @@ sys.exit(int(os.environ.get("DNS_CONFIG_TEST_EXIT", "0")))
                     self.assertFalse((self.root / "hook-ran").exists())
                     self.assertFalse((self.root / "docker-events.jsonl").exists())
 
-    def test_generated_network_name_survives_docker_cli_lowercasing(self):
-        mock = self.root / "mktemp"
-        mock.write_text(f"#!{sys.executable}\n" + '''
-import os
-from pathlib import Path
-directory = Path(os.environ["DNS_CONFIG_TEST_DIR"]) / "aicontainer.AbCd0123Ef"
-directory.mkdir()
-print(directory)
-''')
-        mock.chmod(0o755)
+    def test_generated_names_are_lowercase_and_share_the_random_value(self):
         for config in ("", "append-network=project\n"):
             with self.subTest(config=config):
                 self.config.write_text(config)
                 result = self.run_launcher()
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 record = json.loads(self.calls.read_text())
-                self.assertEqual(record["networks"][0], "yumayo-ai-abcd0123ef")
-                creates = [event for event in self.docker_events()
-                           if event[:2] == ["network", "create"]]
-                self.assertTrue(all(event[-1] == event[-1].lower() for event in creates))
-                self.assertNotIn("yumayo-ai-abcd0123ef",
-                                 json.loads((self.root / "networks.json").read_text()))
-                self.assertFalse((self.root / "aicontainer.AbCd0123Ef").exists())
+                network = record["networks"][0]
+                # Docker CLI は name=... 形式の名前を小文字に変換するため、小文字で生成する。
+                self.assertRegex(network, r"^yumayo-ai-[a-z0-9]{10}$")
+                args = record["args"]
+                self.assertTrue(args[args.index("--name") + 1].endswith(network.removeprefix("yumayo-ai")))
+                self.assertNotIn(network, json.loads((self.root / "networks.json").read_text()))
 
     def test_configured_network_is_created_and_preserved_with_the_exact_name(self):
         self.config.write_text("append-network=project\n")
@@ -743,17 +766,10 @@ print(directory)
                 self.assertIn("Ollama mode is no longer supported", result.stderr)
                 self.assertFalse((self.root / "docker-events.jsonl").exists())
 
-    def mock_random(self, value="AbCd0123Ef"):
-        mock = self.root / "mktemp"
-        mock.write_text(f"#!{sys.executable}\n" + f'''
-import os
-from pathlib import Path
-directory = Path(os.environ["DNS_CONFIG_TEST_DIR"]) / "aicontainer.{value}"
-directory.mkdir()
-print(directory)
-''')
-        mock.chmod(0o755)
-        return value.lower()
+    def launched_random(self):
+        """起動したAIコンテナの専用ネットワーク名から、起動ごとのランダム値を取り出す。"""
+        record = json.loads(self.calls.read_text())
+        return record["networks"][0].removeprefix("yumayo-ai-")
 
     def test_proxy_is_disabled_without_allow_or_containers(self):
         self.config.write_text("allow-dns=example.com\n")
@@ -778,7 +794,6 @@ print(directory)
                               json.loads(self.calls.read_text())["args"])
 
     def test_proxy_name_shares_the_ai_container_name_and_random_value(self):
-        random = self.mock_random()
         workspace = self.root / "My_Project"
         workspace.mkdir()
         (workspace / ".aicontainer").write_text("docker-proxy-allow=pytest\n")
@@ -792,6 +807,7 @@ print(directory)
                 result = subprocess.run(["bash", "-c", 'source "$1"; aicontainer', "test", str(LAUNCHER)],
                                         cwd=workspace, env=self.env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                random = self.launched_random()
                 ai_args = json.loads(self.calls.read_text())["args"]
                 proxy_args = json.loads((self.root / "proxy-calls.json").read_text())["args"]
                 proxy = f"yumayo-ai-proxy-{slug}-{random}"
@@ -808,11 +824,11 @@ print(directory)
                                 events.index(["network", "rm", f"yumayo-ai-{random}"]))
 
     def test_proxy_is_removed_when_ai_container_fails(self):
-        random = self.mock_random()
         self.config.write_text("docker-proxy-allow=pytest\n")
         self.env["DNS_CONFIG_TEST_EXIT"] = "7"
         result = self.run_launcher()
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        random = self.launched_random()
         events = self.docker_events()
         self.assertTrue(any(event[:2] == ["rm", "-f"] and event[2].endswith(random) for event in events))
         self.assertTrue(any(event[:2] == ["volume", "rm"] for event in events))
@@ -947,18 +963,9 @@ print(directory)
                     del self.env["LC_ALL"]
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn(b"\xc2\x9b", result.stderr)
-                if locale == "C":
-                    # UTF-8ロケールでは、不正なUTF-8の行を設定として読み込まない。
-                    self.assertIn(b"custom = a?2Jb", result.stderr)
-                # 設定の解析を経ずに、各ログ関数の置き換えを直接確かめる。
-                for function in ("__aicontainer_log_info", "__aicontainer_log_detail", "__aicontainer_runtime_log info"):
-                    direct = subprocess.run(
-                        ["bash", "-c", 'source "$1"; $2 "$3"; __aicontainer_log_flush_details', "test", str(LAUNCHER), function,
-                         b"a\xc2\x9b2J\xc2\x9d\xff \xe6\x97\xa5"],
-                        env=dict(self.env, LC_ALL=locale), capture_output=True)
-                    self.assertNotIn(b"\xc2\x9b", direct.stderr)
-                    self.assertNotIn(b"\xc2\x9d", direct.stderr)
-                    self.assertIn(b"a?2J?\xff \xe6\x97\xa5", direct.stderr)
+                # ロケールによらず、バイト単位で置き換えて設定として読み込む。
+                self.assertIn(b"custom = a?2Jb\xff", result.stderr)
+                # 各ログ関数の置き換えは launcher/launcher_test.go で直接確かめる。
 
     def test_aimount_expansion_error_does_not_show_other_environment_values(self):
         (self.root / ".aimount").write_text("${UNDEFINED_FOR_TEST:?$LEAK_FOR_TEST}:/mnt\n")

@@ -48,9 +48,6 @@ print_info() {
 # ヘッダー表示
 print_header
 
-# ベースイメージのビルド
-print_step "Building base image 'yumayo-ai-base'..."
-
 TARGET="${1:-all}"
 NO_CACHE_OPT=""
 if [ "$TARGET" = "rebuild" ]; then
@@ -82,6 +79,30 @@ build_proxy() {
     echo ""
 }
 
+# ホストで実行する aicontainer コマンドを Docker 内でビルドし、ホストに配置する。
+LAUNCHER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/aicontainer/bin"
+
+build_launcher() {
+    print_step "Building launcher 'aicontainer'..."
+    local output
+    output="$(mktemp -d)"
+    # docker build --output には BuildKit が必要です（Docker 23.0 以降の既定）。
+    if docker build $NO_CACHE_OPT --output "type=local,dest=$output" launcher &&
+        mkdir -p "$LAUNCHER_DIR" &&
+        install -m 0755 "$output/aicontainer" "$LAUNCHER_DIR/aicontainer.new" &&
+        mv -f "$LAUNCHER_DIR/aicontainer.new" "$LAUNCHER_DIR/aicontainer"; then
+        rm -rf "$output"
+        print_success "Launcher installed: $LAUNCHER_DIR/aicontainer"
+        print_info "Load the shell function with: source .bash_ai_container"
+    else
+        rm -rf "$output"
+        echo ""
+        print_error "Failed to build launcher"
+        exit 1
+    fi
+    echo ""
+}
+
 build_main() {
     print_step "Building main image 'yumayo-ai'..."
     if (cd docker/aicontainer && docker build --no-cache -t yumayo-ai .); then
@@ -96,9 +117,13 @@ build_main() {
 
 case "$TARGET" in
     all)
+        build_launcher
         build_base
         build_proxy
         build_main
+        ;;
+    launcher)
+        build_launcher
         ;;
     base)
         build_base
@@ -111,7 +136,7 @@ case "$TARGET" in
         ;;
     *)
         print_error "Unknown target: $TARGET"
-        print_info "Usage: bash install.sh [all|base|proxy|main|rebuild]"
+        print_info "Usage: bash install.sh [all|launcher|base|proxy|main|rebuild]"
         exit 1
         ;;
 esac

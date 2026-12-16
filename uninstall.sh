@@ -49,7 +49,7 @@ print_info() {
 print_header
 
 # Step 1: proxyコンテナの停止・削除、ボリューム・イメージの削除
-print_step "Step 1/4: Cleaning up proxy resources..."
+print_step "Step 1/5: Cleaning up proxy resources..."
 
 PROXY_IMAGE="yumayo-ai-proxy"
 
@@ -98,7 +98,7 @@ fi
 echo ""
 
 # Step 2: yumayo-ai プレフィックスのネットワークに接続されているコンテナの停止と削除
-print_step "Step 2/4: Stopping and removing containers on 'yumayo-ai*' networks..."
+print_step "Step 2/5: Stopping and removing containers on 'yumayo-ai*' networks..."
 NETWORKS=$(docker network ls --filter "name=^yumayo-ai" --format '{{.Name}}' 2>/dev/null || echo "")
 if [ -n "$NETWORKS" ]; then
     for net in $NETWORKS; do
@@ -123,7 +123,7 @@ fi
 echo ""
 
 # Step 3: Dockerイメージの削除
-print_step "Step 3/4: Removing Docker image 'yumayo-ai'..."
+print_step "Step 3/5: Removing Docker image 'yumayo-ai'..."
 if docker image inspect yumayo-ai &>/dev/null; then
     if docker rmi yumayo-ai &>/dev/null; then
         print_success "Docker image 'yumayo-ai' removed successfully"
@@ -138,7 +138,7 @@ fi
 echo ""
 
 # Step 4: yumayo-ai プレフィックスのDockerネットワークをすべて削除
-print_step "Step 4/4: Removing Docker networks 'yumayo-ai*'..."
+print_step "Step 4/5: Removing Docker networks 'yumayo-ai*'..."
 NETWORKS=$(docker network ls --filter "name=^yumayo-ai" --format '{{.Name}}' 2>/dev/null || echo "")
 if [ -n "$NETWORKS" ]; then
     for net in $NETWORKS; do
@@ -151,6 +151,22 @@ if [ -n "$NETWORKS" ]; then
     done
 else
     print_info "No 'yumayo-ai*' networks found"
+fi
+
+echo ""
+
+# Step 5: ホストに配置した aicontainer コマンドの削除
+print_step "Step 5/5: Removing launcher 'aicontainer'..."
+LAUNCHER_BIN="${XDG_DATA_HOME:-$HOME/.local/share}/aicontainer/bin/aicontainer"
+if [ -f "$LAUNCHER_BIN" ]; then
+    if rm -f "$LAUNCHER_BIN"; then
+        rmdir "${LAUNCHER_BIN%/*}" 2>/dev/null || true
+        print_success "Launcher '$LAUNCHER_BIN' removed"
+    else
+        print_error "Failed to remove launcher '$LAUNCHER_BIN'"
+    fi
+else
+    print_info "Launcher '$LAUNCHER_BIN' not found. Skipping..."
 fi
 
 # 完了メッセージ
