@@ -356,6 +356,8 @@ python3 -m unittest discover -s test -p 'test_*.py'
 
 ホスト側の起動処理（`launcher/`）の単体テストは `bash install.sh launcher` のビルド時にDocker内で実行します。`test/test_aicontainer_dns.py` は、模擬の `docker` コマンドで `.bash_ai_container` 経由の起動を検証します。Goが導入されていれば `launcher/` を一時ディレクトリへビルドして使い、未導入なら `AICONTAINER_BIN` に指定した実行ファイル、または `bash install.sh launcher` で配置した実行ファイルを使います。いずれもない場合はスキップします。
 
+GoやNode.jsをホストに入れずにテストする場合は、リポジトリ直下の `docker-compose.yml` で開発用コンテナ `ai-container-dev` を起動します（`docker compose up -d --build`）。Go・Python・Node.jsを導入済みで、ソースは読み取り専用、ネットワークは外部に出られない internal ネットワークです。ホストと同じ絶対パスにマウントするため、リポジトリ直下で起動してください。ホストのUID/GIDが1000でない場合は `AICONTAINER_DEV_UID` / `AICONTAINER_DEV_GID` を指定します。AIコンテナからは `.aicontainer` に `docker-proxy-containers=ai-container-dev` と必要な `docker-proxy-allow` を追加し、`dp go test ./...` のように実行します。
+
 ### セキュリティ
 
 プロキシは2段階でアクセスを制限します。

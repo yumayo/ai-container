@@ -1,0 +1,36 @@
+# AIコンテナから dp でテストやビルドを実行するための開発用コンテナ。
+# 起動: docker compose up -d --build（このファイルがあるディレクトリで実行する）
+services:
+  dev:
+    build:
+      context: docker/dev
+      args:
+        UID: "${AICONTAINER_DEV_UID:-1000}"
+        GID: "${AICONTAINER_DEV_GID:-1000}"
+    container_name: ai-container-dev
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      # テストは /tmp にビルドしたバイナリを実行するため exec を付ける。
+      - /tmp:rw,exec,nosuid,nodev,mode=1777
+    # AIコンテナと同じ絶対パスにマウントし、dp が引き継ぐ作業ディレクトリをそのまま使えるようにする。
+    working_dir: "${PWD:-/workspace}"
+    networks:
+      - internal
+    volumes:
+      - type: bind
+        source: .
+        target: "${PWD:-/workspace}"
+        read_only: true
+      - type: volume
+        source: build-cache
+        target: /build
+    command: ["sleep", "infinity"]
+
+networks:
+  internal:
+    internal: true
+
+volumes:
+  build-cache:

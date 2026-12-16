@@ -10,3 +10,4 @@
 /launcher/*.go text eol=lf
 /launcher/go.mod text eol=lf
 /launcher/Dockerfile text eol=lf
+/docker/dev/Dockerfile text eol=lf
