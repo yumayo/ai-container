@@ -149,6 +149,7 @@ sys.exit(int(os.environ.get("DNS_CONFIG_TEST_EXIT", "0")))
 ''')
         mock.chmod(0o755)
         self.env = dict(os.environ, DNS_CONFIG_TEST_DIR=str(self.root),
+                        XDG_CACHE_HOME=str(self.root / "cache"),
                         OPENAI_API_KEY="", PATH=str(self.root) + os.pathsep + os.environ["PATH"])
         self.env.pop("DOCKER_API_VERSION", None)
         self.env.pop("AICONTAINER_EVENT_SOCKET", None)

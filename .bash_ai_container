@@ -261,6 +261,73 @@ __aicontainer_process_aiignore_file() {
   done < "$aiignore_file"
 }
 
+__aicontainer_now_us() {
+  if [ -n "$EPOCHREALTIME" ]; then
+    printf '%s' "${EPOCHREALTIME/[.,]/}"
+  else
+    date +%s%6N
+  fi
+}
+
+# 前回の探索で確認したディレクトリ数の保存先を REPLY に入れる。
+# パスにはどんな文字も入りうるため、チェックサムをファイル名にする。
+__aicontainer_scan_count_file() {
+  local abs="$1" sum
+  [[ "$abs" == /* ]] || abs="$PWD/${abs#./}"
+  abs="${abs%/}"
+  sum="$(printf '%s' "${abs:-/}" | cksum)" || return 1
+  REPLY="${XDG_CACHE_HOME:-$HOME/.cache}/aicontainer/scan-counts/${sum// /-}"
+}
+
+__aicontainer_format_seconds() {
+  local total="$1"
+  if ((total >= 3600)); then
+    REPLY="$((total / 3600))時間$((total % 3600 / 60))分"
+  elif ((total >= 60)); then
+    REPLY="$((total / 60))分$((total % 60))秒"
+  else
+    REPLY="${total}秒"
+  fi
+}
+
+# .aiignore の探索の進捗を、端末の最後の行に上書きで表示する。
+# 前回のディレクトリ数があれば、それを全体量として割合と残り時間を見積もる。
+__aicontainer_scan_progress() {
+  local scanned="$1" elapsed_us="$2" expected="$3" current="$4" REPLY
+  # ロケールに依存しないよう、スピナーの文字は配列で持つ。
+  local -a spinner=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+  local elapsed_text status spin
+  spin="${spinner[elapsed_us / 100000 % ${#spinner[@]}]}"
+  __aicontainer_format_seconds "$((elapsed_us / 1000000))"
+  elapsed_text="$REPLY"
+
+  if ((expected > 0 && scanned < expected)); then
+    local percent=$((scanned * 100 / expected)) remaining_text=計算中
+    # 探索の初めは速度が安定しないため、少し経ってから見積もる。
+    if ((elapsed_us >= 2000000)); then
+      __aicontainer_format_seconds "$(((elapsed_us / 1000) * (expected - scanned) / scanned / 1000))"
+      remaining_text="約 $REPLY"
+    fi
+    status="${scanned}/${expected} ディレクトリ (${percent}%) 経過 ${elapsed_text} 残り ${remaining_text}"
+  elif ((expected > 0)); then
+    status="${scanned} ディレクトリ（前回の ${expected} 件を超えました）経過 ${elapsed_text}"
+  else
+    status="${scanned} ディレクトリ 経過 ${elapsed_text}（初回のため残り時間は不明）"
+  fi
+
+  # 表示中のパスで端末を書き換えさせないよう、制御文字を置き換える。
+  local LC_ALL=C c1_lead c1_first c1_last
+  printf -v c1_lead '\302'
+  printf -v c1_first '\200'
+  printf -v c1_last '\237'
+  current="${current//[[:cntrl:]]/?}"
+  current="${current//"$c1_lead"[$c1_first-$c1_last]/?}"
+  # 自動折り返しを止め、端末幅を超えた分は切り捨てて1行に収める。
+  printf '\r\033[?7l           %b%s%b 探索中: %s  %s\033[K\033[?7h' \
+    "$__AICONTAINER_CYAN" "$spin" "$__AICONTAINER_NC" \
+    "$status" "$current" >&2
+}
+
 # ディレクトリ配下の.aiignoreを再帰的に処理する。
 # 浅い階層から順に処理し、非表示にしたディレクトリの中は探索しない。
 # 非表示のディレクトリはコンテナ内で空に見えるため、その中の .aiignore は効果がない。
@@ -289,22 +356,60 @@ __aicontainer_process_aiignore_in_dir() {
   # 階層の深さを先頭に付けて並べ、親ディレクトリの .aiignore を先に処理する。
   # パスは NUL 区切りで扱い、改行を含む名前でも取りこぼさない。
   local -a found=()
-  local entry find_status=""
+  local entry find_status="" scanned_dirs=0
+  # 端末への出力時だけ、探索したディレクトリ数と残り時間の目安を最後の行に表示し続ける。
+  local show_progress=false
+  [ -t 2 ] && show_progress=true
+  local count_file="" expected_dirs=0 scan_started_us next_progress_us=0 now_us
+  __aicontainer_scan_count_file "$base" && count_file="$REPLY"
+  if [ -n "$count_file" ] && [ -f "$count_file" ]; then
+    read -r expected_dirs < "$count_file" || true
+    [[ "$expected_dirs" =~ ^[0-9]+$ ]] || expected_dirs=0
+  fi
+  scan_started_us="$(__aicontainer_now_us)"
   while IFS= read -r -d '' entry; do
-    if [[ "$entry" == status:* ]]; then
-      find_status="${entry#status:}"
-      continue
-    fi
-    # 直下の .aiignore は適用済み。
-    [ "$entry" = "${base%/}/.aiignore" ] && continue
-    found+=("$entry")
+    case "$entry" in
+      d*)
+        ((scanned_dirs++))
+        if [ "$show_progress" = true ]; then
+          # 時刻の取得を減らすため、EPOCHREALTIME が無い Bash では一定件数ごとに更新する。
+          if [ -n "$EPOCHREALTIME" ]; then
+            now_us="${EPOCHREALTIME/[.,]/}"
+          elif ((scanned_dirs % 200 == 0)); then
+            now_us="$(__aicontainer_now_us)"
+          else
+            continue
+          fi
+          if ((now_us >= next_progress_us)); then
+            __aicontainer_scan_progress "$scanned_dirs" "$((now_us - scan_started_us))" "$expected_dirs" "${entry#d}"
+            next_progress_us=$((now_us + 100000))
+          fi
+        fi
+        ;;
+      f*)
+        entry="${entry#f}"
+        # 直下の .aiignore は適用済み。
+        [ "$entry" = "${base%/}/.aiignore" ] && continue
+        found+=("$entry")
+        ;;
+      status:*)
+        find_status="${entry#status:}"
+        ;;
+    esac
   done < <(
-    find "$base" -mindepth 1 \( "${prune_args[@]}" \) -prune -o -name .aiignore ! -type d -print0
+    find "$base" -mindepth 1 \( "${prune_args[@]}" \) -prune -o \
+      -type d -printf 'd%p\0' -o -name .aiignore -printf 'f%p\0'
     printf 'status:%s\0' "$?"
   )
+  [ "$show_progress" = true ] && printf '\r\033[K' >&2
   if [ "$find_status" != 0 ]; then
     __aicontainer_log_error "$base 配下を最後まで確認できなかったため、起動を中止します。読めないディレクトリは .aiignore で非表示にしてください"
     return 1
+  fi
+  __aicontainer_log_detail "確認したディレクトリ: ${scanned_dirs} 件"
+  # 次回の残り時間の目安に使う。保存できなくても起動は続ける。
+  if [ -n "$count_file" ]; then
+    { mkdir -p "${count_file%/*}" && printf '%s\n' "$scanned_dirs" > "$count_file"; } 2>/dev/null || true
   fi
 
   local aiignore_file dir slashes ancestor rel source_path
