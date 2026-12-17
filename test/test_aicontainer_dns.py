@@ -16,7 +16,7 @@ import unittest
 LAUNCHER = Path(__file__).resolve().parents[1] / ".bash_ai_container"
 # .bash_ai_container は Go でビルドした実行ファイル（launcher/）を呼び出す。
 # AICONTAINER_BIN の指定があればそれを、Go があればソースから一時ディレクトリにビルドしたものを、
-# どちらもなければ bash install.sh launcher で配置したものを使う。
+# どちらもなければ make launcher で配置したものを使う。
 LAUNCHER_SOURCE = Path(__file__).resolve().parents[1] / "launcher"
 BINARY = None
 _BUILD_DIRECTORY = None
@@ -40,7 +40,7 @@ def setUpModule():
                   / "yumayo" / "aicontainer" / "bin" / "aicontainer")
     if not os.access(BINARY, os.X_OK):
         raise unittest.SkipTest(f"aicontainer の実行ファイルがありません: {BINARY}"
-                                "（Go を導入するか、bash install.sh launcher を実行するか、AICONTAINER_BIN を指定してください）")
+                                "（Go を導入するか、make launcher を実行するか、AICONTAINER_BIN を指定してください）")
 
 
 def tearDownModule():

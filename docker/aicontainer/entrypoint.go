@@ -435,7 +435,7 @@ func readPrompt() string {
 	command := exec.Command("ls", "-ld", "--", filepath.Dir(promptFile), promptFile)
 	command.Stdout, command.Stderr = os.Stderr, os.Stderr
 	_ = command.Run()
-	fmt.Fprintln(os.Stderr, "aicontainer: ホスト側で bash install.sh main を実行し、AIコンテナを起動し直してください。")
+	fmt.Fprintln(os.Stderr, "aicontainer: ホスト側で make main を実行し、AIコンテナを起動し直してください。")
 	fail(".aimount で上書きしている場合は、マウント元のファイルと親ディレクトリの権限も確認してください。", 1)
 	return ""
 }

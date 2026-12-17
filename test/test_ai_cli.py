@@ -278,7 +278,7 @@ sys.exit(17)
                 self.assertEqual(result.stdout, "")
                 self.assertIn("共通システムプロンプトを読み込めません", result.stderr)
                 self.assertIn(str(self.prompt), result.stderr)
-                self.assertIn("bash install.sh main", result.stderr)
+                self.assertIn("make main", result.stderr)
                 self.assertIn(".aimount", result.stderr)
 
 

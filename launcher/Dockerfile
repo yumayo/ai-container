@@ -1,5 +1,5 @@
 # ホストで実行する aicontainer コマンドをビルドする。ホストへの Go のインストールは不要。
-# bash install.sh launcher から docker build --output で実行ファイルだけを取り出す。
+# make launcher（install.sh）から docker build --output で実行ファイルだけを取り出す。
 FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod ./
