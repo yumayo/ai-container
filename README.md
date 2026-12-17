@@ -7,11 +7,11 @@
 Docker を利用できる Linux / WSL の Bash から実行します。
 
 ```sh
-bash install.sh
+make artifact
 source .bash_ai_container
 ```
 
-`bash install.sh` は、ホストで実行する `aicontainer` コマンド（Go製）をDocker内でビルドし、`${XDG_DATA_HOME:-~/.local/share}/yumayo/aicontainer/bin/aicontainer` に配置します。ホストへのGoのインストールは不要です。ビルドには `docker build --output` を使うため、BuildKit（Docker 23.0以降の既定）が必要です。`.bash_ai_container` は、この実行ファイルを呼び出す `aicontainer` 関数を定義するだけです。
+`make artifact` は、ホストで実行する `aicontainer` コマンド（Go製）をDocker内でビルドし、`${XDG_DATA_HOME:-~/.local/share}/yumayo/aicontainer/bin/aicontainer` に配置します。ホストへのGoのインストールは不要です。ビルドには `docker build --output` を使うため、BuildKit（Docker 23.0以降の既定）が必要です。`.bash_ai_container` は、この実行ファイルを呼び出す `aicontainer` 関数を定義するだけです。
 
 常用する場合は `~/.bashrc` に追加:
 
@@ -23,26 +23,26 @@ echo 'if [ -f ~/.bash_ai_container ]; then . ~/.bash_ai_container; fi' >> ~/.bas
 起動処理（`.aicontainer`・`.aimount`・`.aiignore`・`.env` の読み込み、Dockerネットワーク・プロキシの準備、AIコンテナの起動）は [`launcher/`](launcher/) のGoで実装しています。起動処理を変更・更新した場合は、リポジトリのルートで次を実行してください。イメージの再ビルドは不要です。
 
 ```sh
-bash install.sh launcher
+make launcher
 ```
 
 開発中のバイナリを試す場合は、`AICONTAINER_BIN` に実行ファイルのパスを指定すると、`aicontainer` 関数がそちらを呼び出します。
 
 `.env` の値は、`aicontainer` の実行ファイルと、そこから起動するフック・`docker` コマンドにだけ渡します。呼び出し元のシェルには export しません。`before-start-up` のフックは `bash -c` で実行するため、呼び出し元のシェルで定義した関数やエイリアスは使えません。
 
-PoppyのWSLターミナルでは、Poppyが用意した`AICONTAINER_EVENT_SOCKET`を`aicontainer`が自動検出し、ソケットだけをコンテナへ渡します。対応するPoppy hookを導入すれば、`.aicontainer`への通知用URL・セッションID・IP許可の設定は不要です。通常のWSL内Dockerで動作します。`bash install.sh launcher` でホスト側の起動処理を更新してください。この機能だけならイメージの再ビルドは不要です。
+PoppyのWSLターミナルでは、Poppyが用意した`AICONTAINER_EVENT_SOCKET`を`aicontainer`が自動検出し、ソケットだけをコンテナへ渡します。対応するPoppy hookを導入すれば、`.aicontainer`への通知用URL・セッションID・IP許可の設定は不要です。通常のWSL内Dockerで動作します。`make launcher` でホスト側の起動処理を更新してください。この機能だけならイメージの再ビルドは不要です。
 
 再ビルドする場合:
 
 ```sh
-bash install.sh rebuild  # ベースイメージ含め全て再ビルド
+make rebuild  # ベースイメージ含め全て再ビルド
 ```
 
 Git LFS はベースイメージにインストールし、システム全体で初期設定済みです。既存環境への追加は、ホスト側で次を実行してからAIコンテナを起動し直してください。
 
 ```sh
-bash install.sh base
-bash install.sh main
+make base
+make main
 ```
 
 ## エントリーポイントのビルド
@@ -50,10 +50,10 @@ bash install.sh main
 [`entrypoint.go`](docker/aicontainer/entrypoint.go) はAIイメージのビルド時に、Docker内でGoバイナリへコンパイルします。ホストへのGoのインストールは不要です。既存環境を更新する場合は、リポジトリのルートで次を実行してください。
 
 ```sh
-bash install.sh main
+make main
 ```
 
-初回セットアップの `bash install.sh` でも同じビルドが実行されます。生成したバイナリはAIイメージ内の `/usr/local/lib/aicontainer/entrypoint` に配置されます。
+初回セットアップの `make artifact` でも同じビルドが実行されます。生成したバイナリはAIイメージ内の `/usr/local/lib/aicontainer/entrypoint` に配置されます。
 
 ## 使い方
 
@@ -65,7 +65,7 @@ aicontainer bash         # .aicontainer の tool を維持して bash を起動
 
 Dockerのコンテナ名は `yumayo-ai-{CURRENT_DIR_KEBAB_CASE}-{RANDOM}` です。起動元のディレクトリ名をケバブケースに変換し、末尾に小文字英数字10文字のランダム値を付けます。環境変数 `COMPOSE_PROJECT_NAME` が定義されている場合は、ディレクトリ名の代わりにその値を同じ規則で変換して使います。例えば `MyProject` や `my_project` なら `yumayo-ai-my-project-a1b2c3d4e5` のようになります。空白・記号はハイフンにまとめ、先頭・末尾のハイフンは除去します。英数字が残らない場合はディレクトリ名の部分に `workspace` を使います。起動ごとにランダム値が変わるので、同じディレクトリから複数のコンテナを同時に起動できます。`aicontainer dump` で出力したスクリプトも、実行するたびに新しいランダム値を生成します。
 
-反映には、`bash install.sh launcher` でホスト側の起動処理を更新してください。この変更だけならイメージの再ビルドは不要です。
+反映には、`make launcher` でホスト側の起動処理を更新してください。この変更だけならイメージの再ビルドは不要です。
 
 認証情報・チャット履歴はモードごとに `.claude.local` / `.codex.local` へ分離保存されます。
 
@@ -89,7 +89,7 @@ aicontainer codex
 
 Dockerfileでは既存のGoビルドステージで `CGO_ENABLED=0` と `-trimpath -ldflags="-s -w"` を使い、実行用イメージにバイナリを `/usr/local/lib/aicontainer/entrypoint` として配置します。
 
-統合版への更新時は、`bash install.sh launcher` でホスト側の起動処理を更新し、`bash install.sh main` でAIイメージを再ビルドしてください。`AICONTAINER_LAUNCH_PROFILE_RUNNER` は通常省略できます。独自にビルドしたバイナリを使う場合は、この変数にビルド済みLinuxバイナリの絶対パスを指定すると、読み取り専用でマウントします。Goのソースファイルは指定できません。従来の起動補助スクリプトを指定している呼び出し元も更新してください。
+統合版への更新時は、`make launcher` でホスト側の起動処理を更新し、`make main` でAIイメージを再ビルドしてください。`AICONTAINER_LAUNCH_PROFILE_RUNNER` は通常省略できます。独自にビルドしたバイナリを使う場合は、この変数にビルド済みLinuxバイナリの絶対パスを指定すると、読み取り専用でマウントします。Goのソースファイルは指定できません。従来の起動補助スクリプトを指定している呼び出し元も更新してください。
 
 形式は上記 2 プロパティのみで、ファイルは 1 MiB 以下、引数・環境変数は各 1,000 個以下です。値は NUL を含まない文字列、環境変数名は英字または `_` で始まる英数字・`_` に限ります。プロファイルと起動補助のパスに含まれるカンマ・空白・引用符も保持します。秘密を含むファイルは呼び出し元で Git の対象外にし、AI の終了後に削除してください。プロファイルで通信許可は増えません。HTTP MCP の接続先は `.aicontainer` の `allow-ip` / `allow-dns` で起動前に許可します。
 
@@ -121,7 +121,7 @@ codex_mode=restricted
 
 モードは起動時に環境変数 `AICONTAINER_CODEX_MODE` で共通の起動ラッパーに渡すため、`aicontainer bash` 内からの直接起動や `codex exec` / `codex resume` にも適用されます。認証情報・履歴・ユーザー設定は両モードで共有します。比較する際は、同じモデル・同じ依頼で新しい会話を開始してください。
 
-初回の反映には、`bash install.sh launcher` と `bash install.sh main` を実行して AIコンテナを起動し直してください。その後のモード切り替えは `.aicontainer` を変更し、AIコンテナを起動し直すだけで反映されます。
+初回の反映には、`make launcher` と `make main` を実行して AIコンテナを起動し直してください。その後のモード切り替えは `.aicontainer` を変更し、AIコンテナを起動し直すだけで反映されます。
 
 共通ラッパーは、実行直前のコマンドを `aicontainer: exec:` として標準エラーに表示します。実行ファイル、`--enable` / `--disable`、Web 検索設定などの自動追加した引数を、シェル用に引用して記録します。共通指示の本文と、呼び出し元が渡した設定値・プロンプト・未知の引数は `<redacted>` に置き換え、環境変数の値は出力しません。実際に渡す引数と標準出力は変更しないため、`codex exec --json` などにも利用できます。Claude の起動も同じ形式で記録します。
 
@@ -140,9 +140,9 @@ codex_mode=restricted
 
 プロジェクトの `AGENTS.md` / `CLAUDE.md` も通常どおり読み込まれます。ワークスペースやセッション用の `.claude.local` / `.codex.local` に共通指示を書き込む必要はありません。`aicontainer bash` 内から `claude` / `codex` を起動する場合もラッパーを経由します。
 
-共通指示を変更するには上記ファイルを編集し、`bash install.sh main` でイメージを再ビルドして新しいセッションを開始してください。独自ファイルを使う場合は、既存の `.aimount` で `/etc/aicontainer/system-prompt.md` にマウントすることもできます。
+共通指示を変更するには上記ファイルを編集し、`make main` でイメージを再ビルドして新しいセッションを開始してください。独自ファイルを使う場合は、既存の `.aimount` で `/etc/aicontainer/system-prompt.md` にマウントすることもできます。
 
-`共通システムプロンプトを読み込めません` と表示された場合は、ホスト側で `bash install.sh main` を実行し、AIコンテナを起動し直してください。イメージ内では `/etc/aicontainer` を `0755`、`system-prompt.md` を `0644` で配置し、`ubuntu` ユーザーで読み取れることをビルド時に検証します。`.aimount` で上書きしている場合はマウント元の権限が優先されるため、エラーに表示されるファイルと親ディレクトリの権限も確認してください。
+`共通システムプロンプトを読み込めません` と表示された場合は、ホスト側で `make main` を実行し、AIコンテナを起動し直してください。イメージ内では `/etc/aicontainer` を `0755`、`system-prompt.md` を `0644` で配置し、`ubuntu` ユーザーで読み取れることをビルド時に検証します。`.aimount` で上書きしている場合はマウント元の権限が優先されるため、エラーに表示されるファイルと親ディレクトリの権限も確認してください。
 
 ## 設定ファイル
 
@@ -183,7 +183,7 @@ AIコンテナは常に、外部通信用の専用bridgeネットワーク（`pu
 
 強制終了などで専用ネットワークが残った場合は、次回起動時に未使用か確認して削除します。対象は `yumayo-ai-` に小文字英数字10文字が続く名前で、bridge・コンテナ間通信無効の設定が一致するものです。新しく作成する専用ネットワークには `io.yumayo.aicontainer.network=public` ラベルも付けます。ラベルのない従来の専用ネットワークも回収しますが、別の用途を示す同キーのラベルがあるものは除外します。
 
-接続中のもの、停止中・作成済みを含むコンテナから参照されているもの、今回の `append-network` 指定先は削除しません。起動準備との競合を避けるため、作成から5分未満のものも保留し、それ以降の起動時に再確認します。状態や作成日時を確認できない場合は削除せず、削除に失敗した場合も警告を出して起動を続けます。この変更は `bash install.sh launcher` でホスト側の起動処理を更新すると反映されます。イメージの再ビルドは不要です。
+接続中のもの、停止中・作成済みを含むコンテナから参照されているもの、今回の `append-network` 指定先は削除しません。起動準備との競合を避けるため、作成から5分未満のものも保留し、それ以降の起動時に再確認します。状態や作成日時を確認できない場合は削除せず、削除に失敗した場合も警告を出して起動を続けます。この変更は `make launcher` でホスト側の起動処理を更新すると反映されます。イメージの再ビルドは不要です。
 
 `append-network` を指定した場合は、専用ネットワークに加えて、その名前のDockerネットワークにも参加します。存在しなければbridgeネットワークを作成し、追加ネットワークは終了後も残します。MCPサーバーなどとネットワークを共有する場合に使用してください。同じキーを複数行書くと複数のネットワークに参加でき、重複した名前と空の定義は無視します。追加ネットワークでも、通信先はAPI・認証先、`allow-dns` に指定した名前から解決したIP、`allow-ip` に指定した範囲に制限します。
 
@@ -218,7 +218,7 @@ allow-ip=172.20.0.0/16
 
 localhost、API・認証先、`allow-dns` の解決先、`allow-ip` の範囲以外のIPは許可しません。設定や接続先のIPを更新した場合はAIコンテナを再作成してください。
 
-既存環境で `allow-ip` を使うには、ホスト側で `bash install.sh launcher` と `bash install.sh main` を実行し、AIコンテナを再作成してください。
+既存環境で `allow-ip` を使うには、ホスト側で `make launcher` と `make main` を実行し、AIコンテナを再作成してください。
 
 ### ローカルのMCPサーバーに接続する
 
@@ -255,7 +255,7 @@ ${API_KEY?}:/workspace/api-key
 
 プロキシとボリュームは、AIコンテナの終了時に削除します。異常終了などで残った場合は、次回の起動時に回収します。プロキシには対になる専用ネットワーク名をラベル `io.yumayo.aicontainer.proxy-network` で付け、そのネットワークが存在しないものだけを削除します。専用ネットワークは、どのコンテナにも接続されず作成から5分以上たつと回収されるため、プロキシもその後の起動時に回収されます。`aicontainer dump` の出力にも同じ起動・後始末を含みます。
 
-`bash install.sh` でプロキシイメージを更新すると、次回の AI 起動時から新しいイメージを使います。旧版の `yumayo-ai-proxy-{docker-proxy-name}` は自動では削除しません。不要であれば `docker rm -f` と `docker volume rm` で削除してください。
+`make artifact` でプロキシイメージを更新すると、次回の AI 起動時から新しいイメージを使います。旧版の `yumayo-ai-proxy-{docker-proxy-name}` は自動では削除しません。不要であれば `docker rm -f` と `docker volume rm` で削除してください。
 
 AIコンテナ内で `dp COMMAND [ARG ...]` を実行すると、`docker-proxy-containers` に登録した起動中のコンテナへ Docker Socket Proxy 経由で転送します。ローカルに同名のコマンドが存在しても、`dp npx playwright --version` のように外部コンテナで実行できます。`dp` はGoの標準ライブラリだけで実装した静的リンクのバイナリで、実行時にNode.jsやDocker CLIは不要です。既存の `docker exec` / `docker compose exec` による呼び出しも利用できます。
 
@@ -337,7 +337,7 @@ dp --cwd /path/to/current-directory dotnet test
 
 `docker-proxy-allow=npx playwright` は実際のコマンド列 `npx playwright ...` を許可する設定です。許可ルールに `dp` は付けません。`dp npx playwright test` と呼び出してください。
 
-更新後は `bash install.sh main` でAIイメージを再ビルドしてAIコンテナを起動し直してください。今回の変更に伴うベースイメージやプロキシイメージの再ビルドは不要です。
+更新後は `make main` でAIイメージを再ビルドしてAIコンテナを起動し直してください。今回の変更に伴うベースイメージやプロキシイメージの再ビルドは不要です。
 
 クライアント `dp` の実装は `docker/aicontainer/docker-proxy-client/src/`、Goの単体テストは `docker/aicontainer/docker-proxy-client/test/` にあります。AIイメージのビルド時にGo用ステージでテスト・コンパイルし、`CGO_ENABLED=0` と `-trimpath -ldflags="-s -w"` で生成したバイナリだけを `/usr/local/bin/dp` にコピーします。Goのコンパイラやソースは実行用イメージに追加しません。
 
@@ -354,7 +354,7 @@ node --test test/test_dp.cjs
 python3 -m unittest discover -s test -p 'test_*.py'
 ```
 
-ホスト側の起動処理（`launcher/`）の単体テストは `bash install.sh launcher` のビルド時にDocker内で実行します。`test/test_aicontainer_dns.py` は、模擬の `docker` コマンドで `.bash_ai_container` 経由の起動を検証します。Goが導入されていれば `launcher/` を一時ディレクトリへビルドして使い、未導入なら `AICONTAINER_BIN` に指定した実行ファイル、または `bash install.sh launcher` で配置した実行ファイルを使います。いずれもない場合はスキップします。
+ホスト側の起動処理（`launcher/`）の単体テストは `make launcher` のビルド時にDocker内で実行します。`test/test_aicontainer_dns.py` は、模擬の `docker` コマンドで `.bash_ai_container` 経由の起動を検証します。Goが導入されていれば `launcher/` を一時ディレクトリへビルドして使い、未導入なら `AICONTAINER_BIN` に指定した実行ファイル、または `make launcher` で配置した実行ファイルを使います。いずれもない場合はスキップします。
 
 GoやNode.jsをホストに入れずにテストする場合は、リポジトリ直下の `docker-compose.yml` で開発用コンテナ `ai-container-dev` を起動します（`docker compose up -d --build`）。Go・Python・Node.jsを導入済みで、ソースは読み取り専用、ネットワークは外部に出られない internal ネットワークです。ホストと同じ絶対パスにマウントするため、リポジトリ直下で起動してください。ホストのUID/GIDが1000でない場合は `AICONTAINER_DEV_UID` / `AICONTAINER_DEV_GID` を指定します。AIコンテナからは `.aicontainer` に `docker-proxy-containers=ai-container-dev` と必要な `docker-proxy-allow` を追加し、`dp go test ./...` のように実行します。
 
@@ -410,7 +410,7 @@ Dockerサブネット全体を自動で許可するルールはありません�
 ## アンインストール
 
 ```sh
-bash uninstall.sh
+make uninstall
 ```
 
 ## ライセンス
