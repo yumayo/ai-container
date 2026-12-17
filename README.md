@@ -11,7 +11,7 @@ bash install.sh
 source .bash_ai_container
 ```
 
-`bash install.sh` は、ホストで実行する `aicontainer` コマンド（Go製）をDocker内でビルドし、`${XDG_DATA_HOME:-~/.local/share}/aicontainer/bin/aicontainer` に配置します。ホストへのGoのインストールは不要です。ビルドには `docker build --output` を使うため、BuildKit（Docker 23.0以降の既定）が必要です。`.bash_ai_container` は、この実行ファイルを呼び出す `aicontainer` 関数を定義するだけです。
+`bash install.sh` は、ホストで実行する `aicontainer` コマンド（Go製）をDocker内でビルドし、`${XDG_DATA_HOME:-~/.local/share}/yumayo/aicontainer/bin/aicontainer` に配置します。ホストへのGoのインストールは不要です。ビルドには `docker build --output` を使うため、BuildKit（Docker 23.0以降の既定）が必要です。`.bash_ai_container` は、この実行ファイルを呼び出す `aicontainer` 関数を定義するだけです。
 
 常用する場合は `~/.bashrc` に追加:
 

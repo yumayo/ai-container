@@ -157,10 +157,15 @@ echo ""
 
 # Step 5: ホストに配置した aicontainer コマンドの削除
 print_step "Step 5/5: Removing launcher 'aicontainer'..."
-LAUNCHER_BIN="${XDG_DATA_HOME:-$HOME/.local/share}/aicontainer/bin/aicontainer"
+LAUNCHER_BIN="${XDG_DATA_HOME:-$HOME/.local/share}/yumayo/aicontainer/bin/aicontainer"
 if [ -f "$LAUNCHER_BIN" ]; then
     if rm -f "$LAUNCHER_BIN"; then
-        rmdir "${LAUNCHER_BIN%/*}" 2>/dev/null || true
+        # 空になったディレクトリ（bin, aicontainer, yumayo）を順に削除します。
+        dir="${LAUNCHER_BIN%/*}"
+        for _ in 1 2 3; do
+            rmdir "$dir" 2>/dev/null || break
+            dir="${dir%/*}"
+        done
         print_success "Launcher '$LAUNCHER_BIN' removed"
     else
         print_error "Failed to remove launcher '$LAUNCHER_BIN'"

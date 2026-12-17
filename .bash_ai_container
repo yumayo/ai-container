@@ -2,10 +2,10 @@
 
 # aicontainer の本体は Go で実装したホスト用の実行ファイルです（ソースは launcher/）。
 # この関数は実行ファイルを呼び出すだけです。リポジトリのルートで bash install.sh launcher を実行すると、
-# ${XDG_DATA_HOME:-~/.local/share}/aicontainer/bin/aicontainer にビルドして配置します。
+# ${XDG_DATA_HOME:-~/.local/share}/yumayo/aicontainer/bin/aicontainer にビルドして配置します。
 # 開発中のバイナリを使う場合は、AICONTAINER_BIN に実行ファイルのパスを指定してください。
 aicontainer() {
-  local bin="${AICONTAINER_BIN:-${XDG_DATA_HOME:-$HOME/.local/share}/aicontainer/bin/aicontainer}"
+  local bin="${AICONTAINER_BIN:-${XDG_DATA_HOME:-$HOME/.local/share}/yumayo/aicontainer/bin/aicontainer}"
   if [ ! -x "$bin" ]; then
     printf '\033[0;31m✗ aicontainer の実行ファイルが見つかりません: %s\n  リポジトリのルートで bash install.sh launcher を実行してください。\033[0m\n' "$bin" >&2
     return 1

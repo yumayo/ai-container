@@ -80,7 +80,7 @@ build_proxy() {
 }
 
 # ホストで実行する aicontainer コマンドを Docker 内でビルドし、ホストに配置する。
-LAUNCHER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/aicontainer/bin"
+LAUNCHER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/yumayo/aicontainer/bin"
 
 build_launcher() {
     print_step "Building launcher 'aicontainer'..."

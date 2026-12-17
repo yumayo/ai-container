@@ -37,7 +37,7 @@ def setUpModule():
             raise AssertionError(result.stdout + result.stderr)
     else:
         BINARY = (Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-                  / "aicontainer" / "bin" / "aicontainer")
+                  / "yumayo" / "aicontainer" / "bin" / "aicontainer")
     if not os.access(BINARY, os.X_OK):
         raise unittest.SkipTest(f"aicontainer の実行ファイルがありません: {BINARY}"
                                 "（Go を導入するか、bash install.sh launcher を実行するか、AICONTAINER_BIN を指定してください）")
