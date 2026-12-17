@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -152,5 +153,57 @@ func TestPlanRoundTrip(t *testing.T) {
 	}
 	if decoded.Workdir != plan.Workdir || decoded.Env[0] != plan.Env[0] || decoded.Version != planVersion {
 		t.Fatalf("decoded = %+v", decoded)
+	}
+}
+
+func TestHiddenPathsArePassedAsReadOnlyFile(t *testing.T) {
+	directory := t.TempDir()
+	paths := []string{"/w/secret.txt", "/w/dir\nwith newline"}
+	filename := filepath.Join(directory, "hidden-paths")
+	if err := writeHiddenPaths(filename, paths); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []string
+	if err := json.Unmarshal(contents, &decoded); err != nil || len(decoded) != 2 || decoded[1] != paths[1] {
+		t.Fatalf("decoded = %q, %v", decoded, err)
+	}
+	if info, err := os.Stat(filename); err != nil || info.Mode().Perm() != 0o444 {
+		t.Fatalf("mode = %v, %v", info, err)
+	}
+
+	mount := quoteMount("type=bind", "source="+directory+"/hidden-paths", "target=/etc/aicontainer/hidden-paths", "readonly")
+	s := &session{plan: &Plan{Workdir: "/w", Image: "image", Command: "bash", HiddenPaths: paths}, runtimeDir: directory, network: "n"}
+	if !strings.Contains(strings.Join(s.runArguments(), "\n"), mount) {
+		t.Fatalf("hidden paths are not mounted: %q", s.runArguments())
+	}
+	s.plan.HiddenPaths = nil
+	if strings.Contains(strings.Join(s.runArguments(), "\n"), "/etc/aicontainer/hidden-paths") {
+		t.Fatalf("empty hidden paths should not be mounted: %q", s.runArguments())
+	}
+}
+
+func TestIgnoredPathsAreRecordedInOrder(t *testing.T) {
+	directory := t.TempDir()
+	for _, name := range []string{"b.txt", "a"} {
+		target := filepath.Join(directory, name)
+		if name == "a" {
+			if err := os.Mkdir(target, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(target, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := newMountState(directory)
+	state.addIgnoreEntry(filepath.Join(directory, "b.txt"), "/w/b.txt")
+	state.addIgnoreEntry(filepath.Join(directory, "a"), "/w/a")
+	state.addIgnoreEntry(filepath.Join(directory, "b.txt"), "/w/b.txt")
+	state.addIgnoreEntry(filepath.Join(directory, "missing"), "/w/missing")
+	if got := strings.Join(state.ignorePathsOrder, ","); got != "/w/b.txt,/w/a" {
+		t.Fatalf("ignorePathsOrder = %q", got)
 	}
 }

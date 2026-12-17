@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -215,6 +216,18 @@ func writeAllowList(filename string, values []string) error {
 	return os.Chmod(filename, 0o444)
 }
 
+// writeHiddenPaths は、隠したパスの一覧を JSON の読み取り専用ファイルに書き出す。パスには改行も入りうる。
+func writeHiddenPaths(filename string, paths []string) error {
+	contents, err := json.Marshal(paths)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filename, contents, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(filename, 0o444)
+}
+
 const configCreatedNotice = "# AIコンテナが作成した空の設定ファイルです。AIによる作成を防ぐため、削除しないでください。\n"
 
 // verifyConfigFiles は、起動直前に設定ファイルを確かめ、存在しないものは空の設定ファイルを作る。
@@ -285,6 +298,7 @@ func (s *session) cleanup() {
 		if s.runtimeDir != "" {
 			_ = os.Remove(s.runtimeDir + "/dns")
 			_ = os.Remove(s.runtimeDir + "/ips")
+			_ = os.Remove(s.runtimeDir + "/hidden-paths")
 			_ = os.Remove(s.runtimeDir)
 		}
 	})
@@ -383,6 +397,9 @@ func (s *session) runArguments() []string {
 	if len(plan.AllowIPs) > 0 {
 		args = append(args, "--mount", quoteMount("type=bind", "source="+s.runtimeDir+"/ips", "target=/etc/aicontainer/ips", "readonly"))
 	}
+	if len(plan.HiddenPaths) > 0 {
+		args = append(args, "--mount", quoteMount("type=bind", "source="+s.runtimeDir+"/hidden-paths", "target=/etc/aicontainer/hidden-paths", "readonly"))
+	}
 	for _, mount := range plan.Mounts {
 		args = append(args, "--mount", mount)
 	}
@@ -421,6 +438,12 @@ func (s *session) prepare() error {
 	if len(plan.AllowIPs) > 0 {
 		if err := writeAllowList(s.runtimeDir+"/ips", plan.AllowIPs); err != nil {
 			logError("許可するIPの一時ファイルを作成できませんでした: %v", err)
+			return errAborted
+		}
+	}
+	if len(plan.HiddenPaths) > 0 {
+		if err := writeHiddenPaths(s.runtimeDir+"/hidden-paths", plan.HiddenPaths); err != nil {
+			logError("隠したパスの一時ファイルを作成できませんでした: %v", err)
 			return errAborted
 		}
 	}

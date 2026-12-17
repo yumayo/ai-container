@@ -43,8 +43,9 @@ type ConfigCheck struct {
 type mountState struct {
 	workdir string
 
-	ignoreMounts []string
-	ignorePaths  map[string]bool
+	ignoreMounts     []string
+	ignorePaths      map[string]bool
+	ignorePathsOrder []string
 
 	ignoreFileMounts     map[string]ignoreFileMount
 	ignoreFileMountOrder []string
@@ -99,6 +100,7 @@ func (state *mountState) addIgnoreEntry(hostPath, containerPath string) {
 		return
 	}
 	state.ignorePaths[containerPath] = true
+	state.ignorePathsOrder = append(state.ignorePathsOrder, containerPath)
 	logDetail("非表示: %s", containerPath)
 }
 

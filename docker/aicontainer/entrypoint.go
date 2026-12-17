@@ -3,6 +3,7 @@ package main
 // コンテナ起動・ファイアウォール・CLI の直接起動・起動プロファイルを、このファイルで扱う。
 // claude / codex はビルドしたバイナリへのシンボリックリンク。
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -24,6 +26,7 @@ var toolDirectory = "/usr/local/lib/aicontainer/bin"
 var firewallDNSFile = "/etc/aicontainer/dns"
 var firewallIPsFile = "/etc/aicontainer/ips"
 var firewallHostsFile = "/etc/hosts"
+var hiddenPathsFile = "/etc/aicontainer/hidden-paths"
 var unquotedArgument = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
 
 func fail(message string, code int) {
@@ -592,6 +595,285 @@ func main() {
 		launchTool(args[2], append(args[3:], profile.Arguments...))
 	default:
 		initializeFirewall()
-		execute(args)
+		repositories := hideFromGit(readHiddenPaths())
+		if len(repositories) == 0 {
+			execute(args)
+			return
+		}
+		code := runChild(args)
+		restoreGit(repositories)
+		os.Exit(code)
+	}
+}
+
+// .aiignore で隠したパスは、コンテナ内ではファイルが /dev/null、ディレクトリが空に見えるため、
+// Git には変更や削除に見える。AI が git add -A などで誤ってコミットしないよう、
+// 起動時に追跡中のファイルへ skip-worktree を立て、AI の終了後に立てたものだけを解除する。
+// index はホストと共有するため、立てたパスを Git ディレクトリに記録し、異常終了で残ったものも次回の終了時に解除する。
+// ホストで git を実行すると AI が書き換えられる .git/config でホストのコードが実行されうるため、コンテナ内で扱う。
+
+// skipWorktreeRecord は、Git ディレクトリ内で立てた skip-worktree のパスを記録するファイル名。
+const skipWorktreeRecord = "aicontainer-skip-worktree"
+
+// gitRepository は、skip-worktree を立てたリポジトリ。
+type gitRepository struct {
+	top    string
+	gitDir string
+	// paths は今回立てたパス。記録ファイルは AI が書き換えられるため、解除の対象には手元の一覧も加える。
+	paths []string
+}
+
+func gitLog(color, mark, format string, args ...any) {
+	fmt.Printf("%s[%s] %s %s\033[0m\n", color, time.Now().Format("15:04:05"), mark, fmt.Sprintf(format, args...))
+}
+
+// runGit は、端末に触れずに git を実行して標準出力を返す。
+// 前回の AI が .git/config や .git/hooks に仕込んだ外部コマンド（fsmonitor・フック）は動かさず、止まっても起動を妨げないよう時間を区切る。
+func runGit(directory string, input []byte, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, "git", append([]string{"--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
+	command.Dir = directory
+	if input != nil {
+		command.Stdin = strings.NewReader(string(input))
+	}
+	command.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return command.Output()
+}
+
+// readHiddenPaths は、ランチャーが渡した隠したパス（コンテナ内の絶対パス）の一覧を読む。
+func readHiddenPaths() []string {
+	contents, err := os.ReadFile(hiddenPathsFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	var paths []string
+	if err != nil || json.Unmarshal(contents, &paths) != nil {
+		gitLog("\033[0;33m", "!", "隠したパスの一覧を読めないため、Git の変更から除外しません")
+		return nil
+	}
+	return paths
+}
+
+// locateRepository は、ディレクトリが属するリポジトリの作業ツリーと Git ディレクトリを返す。
+func locateRepository(directory string) (gitRepository, bool) {
+	output, err := runGit(directory, nil, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+	if err != nil {
+		return gitRepository{}, false
+	}
+	lines := strings.Split(strings.TrimSuffix(string(output), "\n"), "\n")
+	if len(lines) != 2 || lines[0] == "" || lines[1] == "" {
+		return gitRepository{}, false
+	}
+	return gitRepository{top: lines[0], gitDir: lines[1]}, true
+}
+
+// listIndex は、ls-files -t の結果を、作業ツリーからのパスとタグの対応で返す。
+func listIndex(directory string, pathspecs ...string) (map[string]string, error) {
+	args := []string{"ls-files", "-z", "-t", "--full-name"}
+	if len(pathspecs) > 0 {
+		args = append(append(args, "--"), pathspecs...)
+	}
+	output, err := runGit(directory, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	entries := map[string]string{}
+	for _, entry := range strings.Split(string(output), "\x00") {
+		if tag, path, found := strings.Cut(entry, " "); found && path != "" {
+			entries[path] = tag
+		}
+	}
+	return entries, nil
+}
+
+func readRecord(repository gitRepository) []string {
+	contents, err := os.ReadFile(filepath.Join(repository.gitDir, skipWorktreeRecord))
+	if err != nil {
+		return nil
+	}
+	var paths []string
+	for _, path := range strings.Split(string(contents), "\x00") {
+		if path != "" {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+func updateSkipWorktree(repository gitRepository, flag string, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	_, err := runGit(repository.top, []byte(strings.Join(paths, "\x00")+"\x00"), "update-index", "-z", flag, "--stdin")
+	return err
+}
+
+// hideFromGit は、隠したパス配下の追跡ファイルに skip-worktree を立て、後で解除するリポジトリを返す。
+// 失敗しても AI の起動は止めない。
+func hideFromGit(hiddenPaths []string) []gitRepository {
+	if len(hiddenPaths) == 0 {
+		return nil
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		return nil
+	}
+	started := time.Now()
+	type pending struct {
+		repository gitRepository
+		paths      map[string]bool
+	}
+	repositories := map[string]*pending{}
+	var order []string
+	addRepository := func(repository gitRepository) *pending {
+		entry, found := repositories[repository.gitDir]
+		if !found {
+			entry = &pending{repository: repository, paths: map[string]bool{}}
+			repositories[repository.gitDir] = entry
+			order = append(order, repository.gitDir)
+		}
+		return entry
+	}
+	// 前回の異常終了で残った記録も、作業ディレクトリのリポジトリなら解除の対象にする。
+	if directory, err := os.Getwd(); err == nil {
+		if repository, ok := locateRepository(directory); ok {
+			addRepository(repository)
+		}
+	}
+	for _, hidden := range hiddenPaths {
+		parent := filepath.Dir(hidden)
+		repository, ok := locateRepository(parent)
+		if !ok {
+			continue
+		}
+		entries, err := listIndex(parent, filepath.Base(hidden))
+		if err != nil {
+			continue
+		}
+		entry := addRepository(repository)
+		for path, tag := range entries {
+			// 利用者が立てた skip-worktree や、競合中のエントリーには触れない。
+			if tag == "H" {
+				entry.paths[path] = true
+			}
+		}
+	}
+
+	var result []gitRepository
+	count := 0
+	for _, gitDir := range order {
+		entry := repositories[gitDir]
+		previous := readRecord(entry.repository)
+		if len(entry.paths) == 0 && len(previous) == 0 {
+			continue
+		}
+		paths := make([]string, 0, len(entry.paths))
+		for path := range entry.paths {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
+		// 立てる前に記録し、途中で終了しても次回の終了時に解除できるようにする。
+		record := append(append([]string(nil), previous...), paths...)
+		if err := os.WriteFile(filepath.Join(gitDir, skipWorktreeRecord), []byte(strings.Join(record, "\x00")+"\x00"), 0o644); err != nil {
+			gitLog("\033[0;33m", "!", "Git ディレクトリに記録できないため、隠したパスを Git の変更から除外しません: %s", entry.repository.top)
+			continue
+		}
+		if err := updateSkipWorktree(entry.repository, "--skip-worktree", paths); err != nil {
+			gitLog("\033[0;33m", "!", "隠したパスを Git の変更から除外できませんでした（index が使用中の可能性があります）: %s", entry.repository.top)
+		} else {
+			count += len(paths)
+		}
+		repository := entry.repository
+		repository.paths = paths
+		result = append(result, repository)
+	}
+	if count > 0 {
+		gitLog("\033[0;32m", "✓", "隠したパスを Git の変更から除外しました: %d 件 (%.3fs)", count, time.Since(started).Seconds())
+	}
+	return result
+}
+
+// restoreGit は、記録した skip-worktree を解除し、ホストの Git で変更を確認できる状態に戻す。
+func restoreGit(repositories []gitRepository) {
+	for _, repository := range repositories {
+		record := append(append([]string(nil), repository.paths...), readRecord(repository)...)
+		entries, err := listIndex(repository.top)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "aicontainer: Git の skip-worktree を解除できませんでした。次回の終了時にも解除を試みます: %s\n", repository.top)
+			continue
+		}
+		var paths []string
+		seen := map[string]bool{}
+		for _, path := range record {
+			if entries[path] == "S" && !seen[path] {
+				seen[path] = true
+				paths = append(paths, path)
+			}
+		}
+		if err := updateSkipWorktree(repository, "--no-skip-worktree", paths); err != nil {
+			fmt.Fprintf(os.Stderr, "aicontainer: Git の skip-worktree を解除できませんでした。次回の終了時にも解除を試みます: %s\n", repository.top)
+			continue
+		}
+		_ = os.Remove(filepath.Join(repository.gitDir, skipWorktreeRecord))
+	}
+}
+
+// runChild は、終了後に後始末できるよう、コマンドを子プロセスとして実行して終了コードを返す。
+func runChild(command []string) int {
+	executable, err := exec.LookPath(command[0])
+	if errors.Is(err, exec.ErrDot) {
+		err = nil
+	}
+	if err != nil {
+		code := 126
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			code = 127
+		}
+		fmt.Fprintln(os.Stderr, "aicontainer: コマンドを起動できません。")
+		return code
+	}
+	// 端末からの Ctrl+C などは子プロセスにも届くため、自分では終了せず受け流す。
+	// 二重に届くと AI ツールの終了操作になりうるため転送しない。転送するのは docker stop などの終了要求だけ。
+	signals := make(chan os.Signal, 8)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTERM, syscall.SIGHUP)
+	child := exec.Command(executable)
+	child.Args = command
+	child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := child.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "aicontainer: コマンドを起動できません。")
+		return 126
+	}
+	go func() {
+		for received := range signals {
+			if received == syscall.SIGTERM || received == syscall.SIGHUP {
+				_ = child.Process.Signal(received)
+			}
+		}
+	}()
+	status := waitChild(child.Process.Pid)
+	// 子の bash がジョブ制御で端末の前面を取っていたため、後始末の出力で止まらないようにする。
+	signal.Ignore(syscall.SIGTTOU, syscall.SIGTTIN)
+	signal.Stop(signals)
+	if status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return status.ExitStatus()
+}
+
+// waitChild は、子プロセスの終了を待つ。PID 1 では、親を失って引き取られたプロセスも回収する。
+func waitChild(pid int) syscall.WaitStatus {
+	for {
+		var status syscall.WaitStatus
+		waited, err := syscall.Wait4(-1, &status, 0, nil)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			// 子の終了を確かめられなかったため、成功扱いにしない。
+			return syscall.WaitStatus(1 << 8)
+		}
+		if waited == pid && (status.Exited() || status.Signaled()) {
+			return status
+		}
 	}
 }

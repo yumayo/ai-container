@@ -10,7 +10,7 @@ import (
 )
 
 // planVersion は、dump の出力と実行するバイナリの対応を確かめる版数。Plan の形を変えたら上げる。
-const planVersion = 1
+const planVersion = 2
 
 // planHeredocDelimiter は、dump の出力で計画を渡すヒアドキュメントの終端。base64 の文字と重ならない。
 const planHeredocDelimiter = "AICONTAINER_PLAN"
@@ -39,6 +39,10 @@ type Plan struct {
 	AllowIPs       []string `json:"allow_ips,omitempty"`
 
 	ConfigChecks []ConfigCheck `json:"config_checks,omitempty"`
+
+	// HiddenPaths は、.aiignore などで隠したコンテナ内のパス。
+	// コンテナ内で Git の変更から除外するため、読み取り専用のファイルで渡す。
+	HiddenPaths []string `json:"hidden_paths,omitempty"`
 
 	Workdir string `json:"workdir"`
 	// Env は docker run の -e に渡す値、Options はその他のオプション、Mounts は --mount に渡す値（いずれも記載順）。

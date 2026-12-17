@@ -369,8 +369,10 @@ func launch(args []string) int {
 	// ワークスペース内の保存先は、AI コンテナから二重に見えないよう隠す。
 	var mounts []string
 	mounts = append(mounts, quoteMount("type=bind", "source="+workdir, "target="+workdir))
+	hiddenPaths := append([]string(nil), state.ignorePathsOrder...)
 	if strings.HasPrefix(sessionDirectory, workdir+"/") {
 		mounts = append(mounts, quoteMount("type=tmpfs", "target="+sessionDirectory, "tmpfs-size=0"))
+		hiddenPaths = append(hiddenPaths, sessionDirectory)
 	}
 	if tool == "codex" {
 		mounts = append(mounts, quoteMount("type=bind", "source="+sessionDirectory, "target=/home/ubuntu/.codex"))
@@ -397,6 +399,7 @@ func launch(args []string) int {
 		AllowDNS:            config.allowDNS,
 		AllowIPs:            config.allowIPs,
 		ConfigChecks:        state.configChecks,
+		HiddenPaths:         hiddenPaths,
 		Workdir:             workdir,
 		Env:                 env,
 		Options:             options,
