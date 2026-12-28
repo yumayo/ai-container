@@ -3,10 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSanitizeReplacesC0AndC1ControlsInAnyEncoding(t *testing.T) {
@@ -199,11 +203,138 @@ func TestIgnoredPathsAreRecordedInOrder(t *testing.T) {
 		}
 	}
 	state := newMountState(directory)
-	state.addIgnoreEntry(filepath.Join(directory, "b.txt"), "/w/b.txt")
-	state.addIgnoreEntry(filepath.Join(directory, "a"), "/w/a")
-	state.addIgnoreEntry(filepath.Join(directory, "b.txt"), "/w/b.txt")
-	state.addIgnoreEntry(filepath.Join(directory, "missing"), "/w/missing")
+	state.addIgnoreEntry(newIgnoreEntry(filepath.Join(directory, "b.txt"), "/w/b.txt"))
+	state.addIgnoreEntry(newIgnoreEntry(filepath.Join(directory, "a"), "/w/a"))
+	state.addIgnoreEntry(newIgnoreEntry(filepath.Join(directory, "b.txt"), "/w/b.txt"))
+	state.addIgnoreEntry(newIgnoreEntry(filepath.Join(directory, "missing"), "/w/missing"))
 	if got := strings.Join(state.ignorePathsOrder, ","); got != "/w/b.txt,/w/a" {
 		t.Fatalf("ignorePathsOrder = %q", got)
+	}
+}
+
+// makeScanTree は、枠の数より多い枝を持つディレクトリを作り、ディレクトリ数と .aiignore のパスを返す。
+func makeScanTree(t *testing.T, base string) (int64, []string) {
+	t.Helper()
+	var directories int64
+	var files []string
+	for branch := 0; branch < scanConcurrency*2; branch++ {
+		current := base
+		for depth := 0; depth < 4; depth++ {
+			current = filepath.Join(current, fmt.Sprintf("d%d", branch))
+			if err := os.Mkdir(current, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			directories++
+		}
+		file := filepath.Join(current, ".aiignore")
+		if err := os.WriteFile(file, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+	}
+	sort.Strings(files)
+	return directories, files
+}
+
+func TestScanGroupFindsEveryFileInEveryMount(t *testing.T) {
+	var scans []*directoryScan
+	var expectedFiles [][]string
+	var total int64
+	// マウント数も枠の数より多くし、枠の待ち合わせで止まらないことを確かめる。
+	for index := 0; index < scanConcurrency+4; index++ {
+		base := t.TempDir()
+		directories, files := makeScanTree(t, base)
+		// 先頭の枝を探索から外す。
+		pruned := filepath.Join(base, "d0")
+		var visible []string
+		for _, file := range files {
+			if !strings.HasPrefix(file, pruned+"/") {
+				visible = append(visible, file)
+			}
+		}
+		total += directories - 4
+		expectedFiles = append(expectedFiles, visible)
+		scans = append(scans, &directoryScan{base: base, prune: map[string]bool{pruned: true}})
+	}
+	group := newScanGroup(scans)
+	if failed := group.run(false); failed != nil {
+		t.Fatalf("scan failed: %s: %v", failed.base, failed.err)
+	}
+	if got := group.totalScanned(); got != total {
+		t.Fatalf("totalScanned = %d, want %d", got, total)
+	}
+	for index, scan := range scans {
+		sort.Strings(scan.found)
+		if !slices.Equal(scan.found, expectedFiles[index]) {
+			t.Fatalf("found[%d] = %q, want %q", index, scan.found, expectedFiles[index])
+		}
+		if !scan.finished.Load() {
+			t.Fatalf("scan %d is not finished", index)
+		}
+	}
+}
+
+func TestScanGroupReportsFailedMount(t *testing.T) {
+	valid := t.TempDir()
+	makeScanTree(t, valid)
+	missing := filepath.Join(t.TempDir(), "missing")
+	group := newScanGroup([]*directoryScan{{base: valid}, {base: missing}})
+	if failed := group.run(false); failed == nil || failed.base != missing {
+		t.Fatalf("failed = %+v", failed)
+	}
+}
+
+func TestProgressStatusSumsAllMounts(t *testing.T) {
+	newScan := func(scanned, expected int64, finished bool) *directoryScan {
+		scan := &directoryScan{expected: expected}
+		scan.scanned.Store(scanned)
+		scan.finished.Store(finished)
+		return scan
+	}
+	for _, test := range []struct {
+		name    string
+		scans   []*directoryScan
+		elapsed time.Duration
+		want    string
+	}{
+		{"終わったマウントは実際の件数で数える", []*directoryScan{newScan(100, 500, true), newScan(100, 700, false)}, 10 * time.Second,
+			"マウント 1/2 完了 合計 200/800 ディレクトリ (25%) 経過 10秒 残り 約 30秒"},
+		{"前回を超えたマウントは残りに数えない", []*directoryScan{newScan(90, 50, false), newScan(10, 110, false)}, 10 * time.Second,
+			"マウント 0/2 完了 合計 100/200 ディレクトリ (50%) 経過 10秒 残り 約 10秒"},
+		{"開始直後は見積もらない", []*directoryScan{newScan(0, 100, false)}, time.Second,
+			"マウント 0/1 完了 合計 0/100 ディレクトリ (0%) 経過 1秒 残り 計算中"},
+		{"初回のマウントが探索中", []*directoryScan{newScan(10, 20, false), newScan(5, unknownScanCount, false)}, 10 * time.Second,
+			"マウント 0/2 完了 合計 15 ディレクトリ 経過 10秒（初回のマウントがあるため残り時間は不明）"},
+		{"初回のマウントが終われば見積もる", []*directoryScan{newScan(10, 20, false), newScan(10, unknownScanCount, true)}, 10 * time.Second,
+			"マウント 1/2 完了 合計 20/30 ディレクトリ (66%) 経過 10秒 残り 約 5秒"},
+		{"すべて前回の件数以上", []*directoryScan{newScan(30, 20, false)}, 10 * time.Second,
+			"マウント 0/1 完了 合計 30 ディレクトリ（前回の件数に達しました）経過 10秒"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := newScanGroup(test.scans).progressStatus(test.elapsed); got != test.want {
+				t.Fatalf("progressStatus = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestReadScanCountRejectsBrokenRecords(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	if got := readScanCount("/work"); got != unknownScanCount {
+		t.Fatalf("missing record = %d", got)
+	}
+	for _, count := range []int64{0, 42, maxScanCount} {
+		writeScanCount("/work", count)
+		if got := readScanCount("/work"); got != count {
+			t.Fatalf("readScanCount = %d, want %d", got, count)
+		}
+	}
+	for _, contents := range []string{"", "x", "-1", "1000000001", "9223372036854775807", "99999999999999999999"} {
+		if err := os.WriteFile(scanCountFile("/work"), []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := readScanCount("/work"); got != unknownScanCount {
+			t.Fatalf("readScanCount(%q) = %d", contents, got)
+		}
 	}
 }

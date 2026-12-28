@@ -4,10 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -82,49 +82,70 @@ func (state *mountState) setConfigDir(destination, source, mode string) {
 	state.configDirs[destination] = configDirectory{source: source, mode: mode}
 }
 
-// addIgnoreEntry は、ファイルを空ファイルに、ディレクトリを空ディレクトリに見せるマウントを追加する。
-func (state *mountState) addIgnoreEntry(hostPath, containerPath string) {
-	if state.ignorePaths[containerPath] {
-		logDetail("非表示（指定済み）: %s", containerPath)
-		return
-	}
-	info, err := os.Stat(hostPath)
-	if err != nil {
-		return
-	}
-	if info.IsDir() {
-		state.ignoreMounts = append(state.ignoreMounts, quoteMount("type=tmpfs", "target="+containerPath, "tmpfs-size=0"))
-	} else if info.Mode().IsRegular() {
-		state.ignoreMounts = append(state.ignoreMounts, quoteMount("type=bind", "source=/dev/null", "target="+containerPath, "readonly"))
-	} else {
-		return
-	}
-	state.ignorePaths[containerPath] = true
-	state.ignorePathsOrder = append(state.ignorePathsOrder, containerPath)
-	logDetail("非表示: %s", containerPath)
+// ignoreEntry は、.aiignore の1行で非表示にするパス。
+type ignoreEntry struct {
+	containerPath string
+	exists        bool
+	directory     bool
 }
 
-// processAiignoreFile は、1つの .aiignore を適用する。
-// 非表示にしたディレクトリは、探索で見つかる形のパスで skip に記録し、以降の .aiignore の探索から外す。
-func (state *mountState) processAiignoreFile(aiignoreFile, base, mountDestination string, skip map[string]bool) error {
+// newIgnoreEntry は、パスの種類を1度だけ確かめる。
+// 探索から外す判定と非表示の適用で同じ結果を使い、探索中に差し替えられても食い違わせない。
+func newIgnoreEntry(hostPath, containerPath string) ignoreEntry {
+	entry := ignoreEntry{containerPath: containerPath}
+	if info, err := os.Stat(hostPath); err == nil {
+		entry.directory = info.IsDir()
+		entry.exists = entry.directory || info.Mode().IsRegular()
+	}
+	return entry
+}
+
+// addIgnoreEntry は、ファイルを空ファイルに、ディレクトリを空ディレクトリに見せるマウントを追加する。
+func (state *mountState) addIgnoreEntry(entry ignoreEntry) {
+	if state.ignorePaths[entry.containerPath] {
+		logDetail("非表示（指定済み）: %s", entry.containerPath)
+		return
+	}
+	if !entry.exists {
+		return
+	}
+	if entry.directory {
+		state.ignoreMounts = append(state.ignoreMounts, quoteMount("type=tmpfs", "target="+entry.containerPath, "tmpfs-size=0"))
+	} else {
+		state.ignoreMounts = append(state.ignoreMounts, quoteMount("type=bind", "source=/dev/null", "target="+entry.containerPath, "readonly"))
+	}
+	state.ignorePaths[entry.containerPath] = true
+	state.ignorePathsOrder = append(state.ignorePathsOrder, entry.containerPath)
+	logDetail("非表示: %s", entry.containerPath)
+}
+
+// ignoreRules は、読み込んだ1つの .aiignore の内容。
+type ignoreRules struct {
+	file    string
+	entries []ignoreEntry
+}
+
+// readAiignoreFile は、1つの .aiignore を読み込む。
+// 非表示にするディレクトリは、探索で見つかる形のパスで skip に記録し、以降の .aiignore の探索から外す。
+func readAiignoreFile(aiignoreFile, base, mountDestination string, skip map[string]bool) (*ignoreRules, error) {
 	// 読めない .aiignore を飛ばすと、非表示にすべきものが見えてしまう。
 	// シンボリックリンクは、AI が仕込むとリンク先のホストのファイルが読み取り専用マウントで
 	// コンテナへ渡り、リンク自体も書き換えられるため受け付けない。
 	if isSymlink(aiignoreFile) {
 		logError(".aiignore にシンボリックリンクは使えないため、起動を中止します: %s", aiignoreFile)
-		return errAborted
+		return nil, errAborted
 	}
 	if !isRegularFile(aiignoreFile) {
 		logError(".aiignore を読めないため、起動を中止します: %s", aiignoreFile)
-		return errAborted
+		return nil, errAborted
 	}
 	contents, err := os.ReadFile(aiignoreFile)
 	if err != nil {
 		logError(".aiignore を読めないため、起動を中止します: %s", aiignoreFile)
-		return errAborted
+		return nil, errAborted
 	}
 
-	logInfo(".aiignore を適用します: %s", aiignoreFile)
+	rules := &ignoreRules{file: aiignoreFile}
 	aiignoreDirectory := parentPath(aiignoreFile)
 	basePrefix := strings.TrimSuffix(base, "/")
 	for _, line := range strings.Split(string(contents), "\n") {
@@ -139,15 +160,24 @@ func (state *mountState) processAiignoreFile(aiignoreFile, base, mountDestinatio
 		relativePath := strings.TrimPrefix(strings.TrimPrefix(hostFullPath, base), "/")
 		// Docker はマウント先を字句的に正規化して比べるため、書き方の違いで重複させない。
 		containerPath := cleanAbsolutePath(mountDestination + "/" + relativePath)
-		state.addIgnoreEntry(hostFullPath, containerPath)
+		entry := newIgnoreEntry(hostFullPath, containerPath)
+		rules.entries = append(rules.entries, entry)
 
 		// 実体のディレクトリだけを探索から外す。シンボリックリンクはたどらない。
 		scanRelative, ok := cleanRelativePath(relativePath)
-		if ok && scanRelative != "" && isDirectory(hostFullPath) && !isSymlink(hostFullPath) {
+		if ok && scanRelative != "" && entry.directory && !isSymlink(hostFullPath) {
 			skip[basePrefix+"/"+scanRelative] = true
 		}
 	}
-	return nil
+	return rules, nil
+}
+
+// applyIgnoreRules は、読み込んだ .aiignore の非表示を追加する。
+func (state *mountState) applyIgnoreRules(rules *ignoreRules) {
+	logInfo(".aiignore を適用します: %s", rules.file)
+	for _, entry := range rules.entries {
+		state.addIgnoreEntry(entry)
+	}
 }
 
 // scanCountFile は、前回の探索で確認したディレクトリ数の保存先を返す。
@@ -176,128 +206,73 @@ func formatSeconds(total int64) string {
 	}
 }
 
-var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+// mountRequest は、.aiignore を確認するマウント。ワークスペースと .aimount の各行に対応する。
+type mountRequest struct {
+	source      string
+	destination string
+	mode        string
+	directory   bool
 
-// showScanProgress は、.aiignore の探索の進捗を端末の最後の行に上書きで表示する。
-// 前回のディレクトリ数があれば、それを全体量として割合と残り時間を見積もる。
-func showScanProgress(scanned, expected int64, elapsed time.Duration, current string) {
-	elapsedMicroseconds := elapsed.Microseconds()
-	spin := spinnerFrames[(elapsedMicroseconds/100000)%int64(len(spinnerFrames))]
-	elapsedText := formatSeconds(elapsedMicroseconds / 1000000)
-	var status string
-	switch {
-	case expected > 0 && scanned < expected:
-		percent := scanned * 100 / expected
-		remaining := "計算中"
-		// 探索の初めは速度が安定しないため、少し経ってから見積もる。
-		if elapsedMicroseconds >= 2000000 {
-			remaining = "約 " + formatSeconds((elapsedMicroseconds/1000)*(expected-scanned)/scanned/1000)
-		}
-		status = fmt.Sprintf("%d/%d ディレクトリ (%d%%) 経過 %s 残り %s", scanned, expected, percent, elapsedText, remaining)
-	case expected > 0:
-		status = fmt.Sprintf("%d ディレクトリ（前回の %d 件を超えました）経過 %s", scanned, expected, elapsedText)
-	default:
-		status = fmt.Sprintf("%d ディレクトリ 経過 %s（初回のため残り時間は不明）", scanned, elapsedText)
-	}
-	// 自動折り返しを止め、端末幅を超えた分は切り捨てて1行に収める。
-	fmt.Fprintf(logOutput, "\r\033[?7l%s%s%s%s 探索中: %s  %s\033[K\033[?7h",
-		detailIndent, colorCyan, spin, colorReset, status, sanitize(current))
+	// skip は、非表示にしたディレクトリ。非表示はこのマウント先にだけ効くため、マウントごとに分ける。
+	skip map[string]bool
+	// top は、マウント元の直下の .aiignore。なければ nil。
+	top  *ignoreRules
+	scan *directoryScan
 }
 
-// directoryScan は、ディレクトリ配下の .aiignore を探す。
-// 非表示にしたディレクトリ（prune）の中と、シンボリックリンクの先はたどらない。
-type directoryScan struct {
-	prune        map[string]bool
-	found        []string
-	scanned      int64
-	expected     int64
-	started      time.Time
-	showProgress bool
-	nextProgress time.Time
-}
-
-func (scan *directoryScan) walk(directory string) error {
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		child := strings.TrimSuffix(directory, "/") + "/" + entry.Name()
-		if scan.prune[child] {
+// scanMounts は、全マウントの配下にある .aiignore を並列に探す。
+// 直下の .aiignore で非表示にしたディレクトリの中は探索しない。
+// 非表示のディレクトリはコンテナ内で空に見えるため、その中の .aiignore は効果がない。
+// .git も中身はコンテナから見え、AI が非表示のディレクトリを移せるため探索する。
+func scanMounts(requests []*mountRequest) error {
+	started := time.Now()
+	logStep(".aiignore を確認します: ワークスペースと追加マウント %d 件", len(requests)-1)
+	var scans []*directoryScan
+	for _, request := range requests {
+		if !request.directory {
 			continue
 		}
-		if entry.IsDir() {
-			scan.scanned++
-			if scan.showProgress {
-				if now := time.Now(); !now.Before(scan.nextProgress) {
-					showScanProgress(scan.scanned, scan.expected, now.Sub(scan.started), child)
-					scan.nextProgress = now.Add(100 * time.Millisecond)
-				}
-			}
-			if err := scan.walk(child); err != nil {
+		base := strings.TrimSuffix(request.source, "/")
+		if base == "" {
+			base = "/"
+		}
+		request.skip = map[string]bool{}
+		topAiignore := strings.TrimSuffix(base, "/") + "/.aiignore"
+		if existsOrSymlink(topAiignore) {
+			top, err := readAiignoreFile(topAiignore, base, request.destination, request.skip)
+			if err != nil {
 				return err
 			}
-			continue
+			request.top = top
 		}
-		if entry.Name() == ".aiignore" {
-			scan.found = append(scan.found, child)
-		}
+		request.scan = &directoryScan{base: base, prune: maps.Clone(request.skip), expected: readScanCount(base)}
+		scans = append(scans, request.scan)
 	}
+
+	group := newScanGroup(scans)
+	if failed := group.run(isTerminal(logOutput)); failed != nil {
+		logError("%s 配下を最後まで確認できなかったため、起動を中止します。読めないディレクトリは .aiignore で非表示にしてください", failed.base)
+		return errAborted
+	}
+	for _, scan := range scans {
+		writeScanCount(scan.base, scan.scanned.Load())
+	}
+	logSuccess(".aiignore を確認しました: 合計 %d ディレクトリ (%s)", group.totalScanned(), formatElapsed(started))
 	return nil
 }
 
-// processAiignoreInDir は、ディレクトリ配下の .aiignore を再帰的に処理する。
-// 浅い階層から順に処理し、非表示にしたディレクトリの中は探索しない。
-// 非表示のディレクトリはコンテナ内で空に見えるため、その中の .aiignore は効果がない。
-func (state *mountState) processAiignoreInDir(sourceDirectory, mountDestination string) error {
-	base := strings.TrimSuffix(sourceDirectory, "/")
-	if base == "" {
-		base = "/"
-	}
-	basePrefix := strings.TrimSuffix(base, "/")
-	// 非表示はこのマウント先にだけ効くため、探索から外す一覧はマウントごとに分ける。
-	skip := map[string]bool{}
-
-	// 直下の .aiignore を先に適用し、そこで非表示にしたディレクトリを探索から外す。
-	topAiignore := basePrefix + "/.aiignore"
-	if existsOrSymlink(topAiignore) {
-		if err := state.processAiignoreFile(topAiignore, base, mountDestination, skip); err != nil {
-			return err
-		}
-	}
-
-	// .git も中身はコンテナから見え、AI が非表示のディレクトリを移せるため探索する。
-	scan := &directoryScan{prune: map[string]bool{}, started: time.Now(), showProgress: isTerminal(logOutput)}
-	for skipped := range skip {
-		scan.prune[skipped] = true
-	}
-	countFile := scanCountFile(base)
-	if countFile != "" {
-		if contents, err := os.ReadFile(countFile); err == nil {
-			if expected, err := strconv.ParseInt(strings.TrimSpace(string(contents)), 10, 64); err == nil && expected > 0 {
-				scan.expected = expected
-			}
-		}
-	}
-	walkErr := scan.walk(base)
-	if scan.showProgress {
-		fmt.Fprint(logOutput, "\r\033[K")
-	}
-	if walkErr != nil {
-		logError("%s 配下を最後まで確認できなかったため、起動を中止します。読めないディレクトリは .aiignore で非表示にしてください", base)
-		return errAborted
-	}
-	logDetail("確認したディレクトリ: %d 件", scan.scanned)
-	// 次回の残り時間の目安に使う。保存できなくても起動は続ける。
-	if countFile != "" {
-		if os.MkdirAll(parentPath(countFile), 0o755) == nil {
-			_ = os.WriteFile(countFile, []byte(strconv.FormatInt(scan.scanned, 10)+"\n"), 0o644)
-		}
+// applyAiignore は、1つのマウントで見つけた .aiignore を浅い階層から順に適用する。
+func (state *mountState) applyAiignore(request *mountRequest) error {
+	base, skip := request.scan.base, request.skip
+	logDetail("確認したディレクトリ: %d 件", request.scan.scanned.Load())
+	if request.top != nil {
+		state.applyIgnoreRules(request.top)
 	}
 
 	// 階層の深さ、パスの順に並べ、親ディレクトリの .aiignore を先に処理する。
-	found := make([]string, 0, len(scan.found))
-	for _, aiignoreFile := range scan.found {
+	topAiignore := strings.TrimSuffix(base, "/") + "/.aiignore"
+	found := make([]string, 0, len(request.scan.found))
+	for _, aiignoreFile := range request.scan.found {
 		// 直下の .aiignore は適用済み。
 		if aiignoreFile != topAiignore {
 			found = append(found, aiignoreFile)
@@ -311,7 +286,7 @@ func (state *mountState) processAiignoreInDir(sourceDirectory, mountDestination 
 		return found[left] < found[right]
 	})
 
-	mountPrefix := strings.TrimSuffix(mountDestination, "/")
+	mountPrefix := strings.TrimSuffix(request.destination, "/")
 	for _, aiignoreFile := range found {
 		// 先に処理した .aiignore で非表示になったディレクトリの中は読まない。
 		hidden := false
@@ -324,9 +299,11 @@ func (state *mountState) processAiignoreInDir(sourceDirectory, mountDestination 
 		if hidden {
 			continue
 		}
-		if err := state.processAiignoreFile(aiignoreFile, base, mountDestination, skip); err != nil {
+		rules, err := readAiignoreFile(aiignoreFile, base, request.destination, skip)
+		if err != nil {
 			return err
 		}
+		state.applyIgnoreRules(rules)
 		// 下層の .aiignore も、AI が書き換えて次回の起動で非表示を外せないよう読み取り専用にする。
 		relative := strings.TrimPrefix(strings.TrimPrefix(aiignoreFile, base), "/")
 		target := mountPrefix + "/" + relative
@@ -528,32 +505,35 @@ func (state *mountState) coverConfigAliases() error {
 	return nil
 }
 
-// prepareMount は、.aimount の1行分の追加マウントを準備する。
-func (state *mountState) prepareMount(source, destination, mode string) error {
+// newMountRequest は、.aimount の1行分の追加マウントを表す。
+func newMountRequest(source, destination, mode string) *mountRequest {
 	// Docker と同じく正規化し、末尾の / などで重なりの判定を外さない。
 	if strings.HasPrefix(destination, "/") {
 		destination = cleanAbsolutePath(destination)
 	}
-	started := time.Now()
+	return &mountRequest{source: source, destination: destination, mode: mode, directory: isDirectory(source)}
+}
+
+// prepareMount は、.aiignore を確認し終えた追加マウントを準備する。
+func (state *mountState) prepareMount(request *mountRequest) error {
 	modeLabel := "読み書き"
-	if mode == "ro" {
+	if request.mode == "ro" {
 		modeLabel = "読み取り専用"
 	}
-	logStep("追加マウントを準備します: %s -> %s（%s）", source, destination, modeLabel)
+	logStep("追加マウントを準備します: %s -> %s（%s）", request.source, request.destination, modeLabel)
 
-	fields := []string{"type=bind", "source=" + source, "target=" + destination}
-	if mode == "ro" {
+	fields := []string{"type=bind", "source=" + request.source, "target=" + request.destination}
+	if request.mode == "ro" {
 		fields = append(fields, "readonly")
 	}
 	state.mounts = append(state.mounts, quoteMount(fields...))
-	state.mountPaths[destination] = true
+	state.mountPaths[request.destination] = true
 
-	if isDirectory(source) {
-		if err := state.processAiignoreInDir(source, destination); err != nil {
+	if request.directory {
+		if err := state.applyAiignore(request); err != nil {
 			return err
 		}
-		state.setConfigDir(destination, source, mode)
+		state.setConfigDir(request.destination, request.source, request.mode)
 	}
-	logSuccess("追加マウントを準備しました: %s (%s)", destination, formatElapsed(started))
 	return nil
 }

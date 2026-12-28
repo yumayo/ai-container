@@ -73,17 +73,18 @@ func expandMountLine(line string) (string, error) {
 	return strings.TrimRight(string(output), "\n"), nil
 }
 
-// processMountFile は、ワークスペースの .aimount を読み込み、追加マウントを準備する。
-func processMountFile(state *mountState, workdir string) error {
+// readMountFile は、ワークスペースの .aimount を読み込み、追加マウントの一覧を記載順で返す。
+func readMountFile(workdir string) ([]*mountRequest, error) {
 	filename := workdir + "/.aimount"
 	if !isRegularFile(filename) {
-		return nil
+		return nil, nil
 	}
 	contents, err := os.ReadFile(filename)
 	if err != nil {
 		logError(".aimount を読めないため、起動を中止します: %s", filename)
-		return errAborted
+		return nil, errAborted
 	}
+	var requests []*mountRequest
 	for _, line := range strings.Split(string(contents), "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if line == "" || commentLine.MatchString(line) {
@@ -92,7 +93,7 @@ func processMountFile(state *mountState, workdir string) error {
 		expanded, err := expandMountLine(line)
 		if err != nil {
 			logError("environment variable error: %s", line)
-			return errAborted
+			return nil, errAborted
 		}
 		// 最初の : でパスを分割し、末尾の :ro / :rw だけをモードとして取り出す。
 		source, destination, _ := strings.Cut(expanded, ":")
@@ -107,7 +108,7 @@ func processMountFile(state *mountState, workdir string) error {
 		}
 		if source == "" || destination == "" {
 			logError("invalid format (expected 'src:dst[:ro|rw]'): %s", line)
-			return errAborted
+			return nil, errAborted
 		}
 		// 相対パスを絶対パスに変換し、シンボリックリンクを解決する。
 		if !strings.HasPrefix(source, "/") {
@@ -115,18 +116,16 @@ func processMountFile(state *mountState, workdir string) error {
 		}
 		if _, err := os.Stat(source); err != nil {
 			logError("mount source not found: %s", source)
-			return errAborted
+			return nil, errAborted
 		}
 		realSource, err := realPath(source)
 		if err != nil {
 			logError("mount source not found: %s", source)
-			return errAborted
+			return nil, errAborted
 		}
-		if err := state.prepareMount(realSource, destination, mode); err != nil {
-			return err
-		}
+		requests = append(requests, newMountRequest(realSource, destination, mode))
 	}
-	return nil
+	return requests, nil
 }
 
 // runHook は、.aicontainer の hook をホストのワークスペースで実行する。
@@ -289,14 +288,23 @@ func launch(args []string) int {
 	}
 
 	state := newMountState(workdir)
-	scanStarted := time.Now()
-	logStep("ワークスペースの .aiignore を確認します: %s", workdir)
-	if state.processAiignoreInDir(workdir, workdir) != nil {
+	additionalMounts, err := readMountFile(workdir)
+	if err != nil {
 		return 1
 	}
-	logSuccess("ワークスペースを確認しました (%s)", formatElapsed(scanStarted))
-	if processMountFile(state, workdir) != nil {
+	// 残り時間を全マウントの合計で示すため、適用の前にすべての .aiignore をまとめて探す。
+	workspace := &mountRequest{source: workdir, destination: workdir, mode: "rw", directory: true}
+	if scanMounts(append([]*mountRequest{workspace}, additionalMounts...)) != nil {
 		return 1
+	}
+	logStep("ワークスペースを準備します: %s", workdir)
+	if state.applyAiignore(workspace) != nil {
+		return 1
+	}
+	for _, request := range additionalMounts {
+		if state.prepareMount(request) != nil {
+			return 1
+		}
 	}
 	if state.prepareAllConfigMounts() != nil {
 		return 1
