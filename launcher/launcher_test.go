@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -271,6 +272,32 @@ func TestScanGroupFindsEveryFileInEveryMount(t *testing.T) {
 		if !scan.finished.Load() {
 			t.Fatalf("scan %d is not finished", index)
 		}
+	}
+}
+
+// 1つのマウントに大半のディレクトリが偏っていても、すべてのワーカーが同時に読むことを確かめる。
+func TestScanGroupUsesEveryWorkerForOneMount(t *testing.T) {
+	small, large := t.TempDir(), t.TempDir()
+	makeScanTree(t, large)
+	group := newScanGroup([]*directoryScan{{base: small}, {base: large}})
+	var reading atomic.Int64
+	full := make(chan struct{})
+	group.readDirectory = func(directory string) ([]os.DirEntry, error) {
+		// 枝の中の読み取りは、上限の数がそろうまで終わらせない。
+		if directory != small && directory != large {
+			if reading.Add(1) == scanConcurrency {
+				close(full)
+			}
+			select {
+			case <-full:
+			case <-time.After(10 * time.Second):
+				return nil, fmt.Errorf("同時に読んだのは %d 件だけ", reading.Load())
+			}
+		}
+		return os.ReadDir(directory)
+	}
+	if failed := group.run(false); failed != nil {
+		t.Fatal(failed.err)
 	}
 }
 

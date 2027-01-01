@@ -11,8 +11,8 @@ import (
 )
 
 // scanConcurrency は、同時に読み取るディレクトリ数の上限。
-// Windows 側のファイルのように1回の読み取りが遅い場所では、CPU 数より多く並べるほど速い。
-const scanConcurrency = 16
+// 読み取りの待ち時間が大半を占めるため、CPU 数より多く並べるほど速い。
+const scanConcurrency = 64
 
 // unknownScanCount は、前回のディレクトリ数の記録がないことを表す。
 const unknownScanCount = -1
@@ -29,94 +29,149 @@ type directoryScan struct {
 	// expected は、前回の探索で確認したディレクトリ数。初回は unknownScanCount。
 	expected int64
 
+	// scanned は、読み終えたディレクトリ数。マウント元自体は数えない。
 	scanned  atomic.Int64
 	finished atomic.Bool
-	children sync.WaitGroup
 
-	mutex sync.Mutex
-	found []string
-	err   error
+	// 以下は scanGroup.mutex で保護する。
+	// pending は、見つけたがまだ読み終えていないディレクトリ数。0 になれば探索が終わる。
+	pending int
+	found   []string
+	err     error
 }
 
-// scanGroup は、全マウントの探索で同時実行数の上限と進捗を共有する。
-// 先に終わったマウントの分の枠を残りのマウントに回すため、全体の速度から残り時間を見積もれる。
+// scanTask は、これから読むディレクトリ。
+type scanTask struct {
+	scan      *directoryScan
+	directory string
+}
+
+// scanGroup は、全マウントの未読のディレクトリを1つの待ち行列に集め、空いたワーカーから順に読む。
+// マウントごとにディレクトリ数が違っても、残りがある限りすべてのワーカーが働く。
 type scanGroup struct {
 	scans   []*directoryScan
-	slots   chan struct{}
-	failed  atomic.Bool
 	current atomic.Pointer[string]
+	// readDirectory は、テストで差し替える。
+	readDirectory func(string) ([]os.DirEntry, error)
+
+	mutex sync.Mutex
+	// wake は、待ち行列への追加と探索の終わりを、待っているワーカーに知らせる。
+	wake  *sync.Cond
+	queue []scanTask
+	// failed は、読めないディレクトリがあり、残りを読まずに終えることを表す。
+	failed bool
+	// reading は読み取り中、idle は待機中のワーカー数。
+	reading int
+	idle    int
 }
 
 func newScanGroup(scans []*directoryScan) *scanGroup {
-	return &scanGroup{scans: scans, slots: make(chan struct{}, scanConcurrency)}
+	group := &scanGroup{scans: scans, readDirectory: os.ReadDir}
+	group.wake = sync.NewCond(&group.mutex)
+	return group
 }
 
-// walk は、呼び出し元が確保した枠の中でディレクトリをたどる。
-// 枠が空いていれば子ディレクトリを並列に、なければ自分で順にたどる。枠を待たないためデッドロックしない。
-func (group *scanGroup) walk(scan *directoryScan, directory string) {
-	// 1か所でも失敗すれば起動を中止するため、残りは読まない。
-	if group.failed.Load() {
-		return
-	}
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		scan.mutex.Lock()
-		if scan.err == nil {
-			scan.err = err
+// work は、待ち行列が空になり、追加しうる読み取りもなくなるまでディレクトリを読む。
+func (group *scanGroup) work() {
+	group.mutex.Lock()
+	defer group.mutex.Unlock()
+	for {
+		for len(group.queue) == 0 {
+			if group.reading == 0 {
+				group.wake.Broadcast()
+				return
+			}
+			group.idle++
+			group.wake.Wait()
+			group.idle--
 		}
-		scan.mutex.Unlock()
-		group.failed.Store(true)
-		return
+		// 後に見つけたものから読み、待ち行列が長くなりすぎないようにする。
+		last := len(group.queue) - 1
+		task := group.queue[last]
+		group.queue[last] = scanTask{}
+		group.queue = group.queue[:last]
+		group.reading++
+		group.mutex.Unlock()
+
+		children, aiignoreFile, err := group.read(task)
+
+		group.mutex.Lock()
+		group.reading--
+		scan := task.scan
+		if err != nil {
+			if scan.err == nil {
+				scan.err = err
+			}
+			// 1か所でも失敗すれば起動を中止するため、残りは読まない。
+			group.failed = true
+			group.queue = nil
+		}
+		if group.failed {
+			continue
+		}
+		if aiignoreFile != "" {
+			scan.found = append(scan.found, aiignoreFile)
+		}
+		if task.directory != scan.base {
+			scan.scanned.Add(1)
+		}
+		scan.pending += len(children) - 1
+		if scan.pending == 0 {
+			scan.finished.Store(true)
+		}
+		group.queue = append(group.queue, children...)
+		// 1件は自分で読むため、残りの分だけ起こす。
+		for count := min(len(children)-1, group.idle); count > 0; count-- {
+			group.wake.Signal()
+		}
 	}
+}
+
+// read は、1つのディレクトリを読み、続けて読む子ディレクトリと .aiignore のパス（なければ空）を返す。
+func (group *scanGroup) read(task scanTask) (children []scanTask, aiignoreFile string, err error) {
+	group.current.Store(&task.directory)
+	entries, err := group.readDirectory(task.directory)
+	if err != nil {
+		return nil, "", err
+	}
+	prefix := strings.TrimSuffix(task.directory, "/") + "/"
 	for _, entry := range entries {
-		child := strings.TrimSuffix(directory, "/") + "/" + entry.Name()
-		if scan.prune[child] {
+		if !entry.IsDir() && entry.Name() != ".aiignore" {
+			continue
+		}
+		child := prefix + entry.Name()
+		if task.scan.prune[child] {
 			continue
 		}
 		if entry.IsDir() {
-			scan.scanned.Add(1)
-			group.current.Store(&child)
-			select {
-			case group.slots <- struct{}{}:
-				scan.children.Add(1)
-				go func() {
-					defer scan.children.Done()
-					defer func() { <-group.slots }()
-					group.walk(scan, child)
-				}()
-			default:
-				group.walk(scan, child)
-			}
-			continue
-		}
-		if entry.Name() == ".aiignore" {
-			scan.mutex.Lock()
-			scan.found = append(scan.found, child)
-			scan.mutex.Unlock()
+			children = append(children, scanTask{scan: task.scan, directory: child})
+		} else {
+			aiignoreFile = child
 		}
 	}
+	return children, aiignoreFile, nil
 }
 
 // run は、すべてのマウントを並列に探索し、終わるまで進捗を表示する。
 // 最後まで確認できなかったマウントがあれば、記載順で最初のものを返す。
 func (group *scanGroup) run(showProgress bool) *directoryScan {
 	started := time.Now()
-	var roots sync.WaitGroup
 	for _, scan := range group.scans {
-		roots.Add(1)
+		scan.pending = 1
+		group.queue = append(group.queue, scanTask{scan: scan, directory: scan.base})
+	}
+	var workers sync.WaitGroup
+	for range scanConcurrency {
+		workers.Add(1)
 		go func() {
-			defer roots.Done()
-			group.slots <- struct{}{}
-			group.walk(scan, scan.base)
-			<-group.slots
-			scan.children.Wait()
-			scan.finished.Store(true)
+			defer workers.Done()
+			group.work()
 		}()
 	}
 	if showProgress {
 		done := make(chan struct{})
 		go func() {
-			roots.Wait()
+			workers.Wait()
 			close(done)
 		}()
 		ticker := time.NewTicker(100 * time.Millisecond)
@@ -131,7 +186,7 @@ func (group *scanGroup) run(showProgress bool) *directoryScan {
 		}
 		fmt.Fprint(logOutput, "\r\033[K")
 	} else {
-		roots.Wait()
+		workers.Wait()
 	}
 	for _, scan := range group.scans {
 		if scan.err != nil {
