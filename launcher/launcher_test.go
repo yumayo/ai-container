@@ -301,6 +301,33 @@ func TestScanGroupUsesEveryWorkerForOneMount(t *testing.T) {
 	}
 }
 
+// 残り時間の見積もりに全マウントの速度が要るため、数の多いマウントがあっても、どのマウントも早くから読むことを確かめる。
+func TestScanGroupReadsMountsInTurn(t *testing.T) {
+	var scans []*directoryScan
+	for range 3 {
+		base := t.TempDir()
+		makeScanTree(t, base)
+		scans = append(scans, &directoryScan{base: base})
+	}
+	group := newScanGroup(scans)
+	var order []string
+	group.readDirectory = func(directory string) ([]os.DirEntry, error) {
+		order = append(order, directory)
+		return os.ReadDir(directory)
+	}
+	group.work()
+	for index, directory := range order[:3*len(scans)] {
+		if base := scans[index%len(scans)].base; directory != base && !strings.HasPrefix(directory, base+"/") {
+			t.Fatalf("order[%d] = %q, want a directory in %q", index, directory, base)
+		}
+	}
+	for index, scan := range scans {
+		if !scan.finished.Load() || scan.readTime.Load() <= 0 {
+			t.Fatalf("scan %d: finished = %t, readTime = %d", index, scan.finished.Load(), scan.readTime.Load())
+		}
+	}
+}
+
 func TestScanGroupReportsFailedMount(t *testing.T) {
 	valid := t.TempDir()
 	makeScanTree(t, valid)
@@ -315,7 +342,13 @@ func TestProgressStatusSumsAllMounts(t *testing.T) {
 	newScan := func(scanned, expected int64, finished bool) *directoryScan {
 		scan := &directoryScan{expected: expected}
 		scan.scanned.Store(scanned)
+		scan.readTime.Store(scanned * int64(time.Millisecond))
 		scan.finished.Store(finished)
+		return scan
+	}
+	// withReadTime は、1件あたりの読み取り時間を変える。
+	withReadTime := func(scan *directoryScan, perDirectory time.Duration) *directoryScan {
+		scan.readTime.Store(scan.scanned.Load() * int64(perDirectory))
 		return scan
 	}
 	for _, test := range []struct {
@@ -334,6 +367,15 @@ func TestProgressStatusSumsAllMounts(t *testing.T) {
 			"マウント 0/2 完了 合計 15 ディレクトリ 経過 10秒（初回のマウントがあるため残り時間は不明）"},
 		{"初回のマウントが終われば見積もる", []*directoryScan{newScan(10, 20, false), newScan(10, unknownScanCount, true)}, 10 * time.Second,
 			"マウント 1/2 完了 合計 20/30 ディレクトリ (66%) 経過 10秒 残り 約 5秒"},
+		// 64件並列で10秒読み、遅い側に 20ms * 30000件、速い側に 2ms * 2000件を費やした状態。残りは速い側の 2ms * 90000件。
+		{"遅いマウントの速度を速いマウントの残りに当てはめない", []*directoryScan{
+			withReadTime(newScan(30000, 30000, true), 20*time.Millisecond), withReadTime(newScan(2000, 92000, false), 2*time.Millisecond)}, 10 * time.Second,
+			"マウント 1/2 完了 合計 32000/122000 ディレクトリ (26%) 経過 10秒 残り 約 3秒"},
+		{"速いマウントの速度を遅いマウントの残りに当てはめない", []*directoryScan{
+			withReadTime(newScan(90000, 90000, true), time.Millisecond), withReadTime(newScan(1000, 11000, false), 10*time.Millisecond)}, 10 * time.Second,
+			"マウント 1/2 完了 合計 91000/101000 ディレクトリ (90%) 経過 10秒 残り 約 10秒"},
+		{"速度の分からないマウントが残っていれば見積もらない", []*directoryScan{newScan(10, 20, false), newScan(0, 10, false)}, 10 * time.Second,
+			"マウント 0/2 完了 合計 10/30 ディレクトリ (33%) 経過 10秒 残り 計算中"},
 		{"すべて前回の件数以上", []*directoryScan{newScan(30, 20, false)}, 10 * time.Second,
 			"マウント 0/1 完了 合計 30 ディレクトリ（前回の件数に達しました）経過 10秒"},
 	} {
